@@ -161,22 +161,35 @@ test("a probe is offered when connected, after a failure, or for a custom server
   expect(canProbe(integration("A", { state: "needs-auth" }))).toBe(false);
 });
 
+test("a server the host calls itself is named without an address", () => {
+  const google = integration("Google Calendar", {
+    transport: { type: "google", service: "google-calendar" },
+  });
+  expect([host(google), endpoint(google)]).toEqual(["Google", "Google's MCP server"]);
+  expect(host(integration("Notion"))).toBe("x.test");
+});
+
 test("the endpoint and host lines follow the transport", () => {
   const stdio = integration("Local", {
     transport: { type: "stdio", command: "npx", args: ["-y", "srv"], envKeys: ["TOKEN"] },
   });
   expect(endpoint(stdio)).toBe("npx -y srv TOKEN=•••");
   expect(host(stdio)).toBe("npx");
-  const builtin = integration("Mail", { transport: { type: "builtin", service: "gmail" } });
-  expect(endpoint(builtin)).toBe("Runs inside Tomte");
-  expect(host(builtin)).toBe("Built in");
   expect(host(integration("Remote"))).toBe("x.test");
   expect(host(integration("Bad", { transport: { type: "http", url: "not a url" } }))).toBe(
     "not a url",
   );
 });
 
-test("policy counts and the coarse age of a state change", () => {
+test("policies are counted per setting, also the ones no tool has", () => {
+  expect(policyCounts([tool("a"), tool("b"), { ...tool("c"), policy: "auto" }])).toEqual({
+    off: 0,
+    ask: 2,
+    auto: 1,
+  });
+});
+
+test("policy counts include every setting that appears on a tool", () => {
   expect(
     policyCounts([
       tool("a", { policy: "off" }),
@@ -185,6 +198,19 @@ test("policy counts and the coarse age of a state change", () => {
       tool("d"),
     ]),
   ).toEqual({ off: 1, ask: 2, auto: 1 });
+});
+
+test("the age of a state change grows from minutes to hours to days", () => {
+  const now = Date.now();
+  expect(ago(now - 59_000, now)).toBe("just now");
+  // A clock that ran ahead is not a time in the future.
+  expect(ago(now + 5_000, now)).toBe("just now");
+  expect(ago(now - 5 * 60_000, now)).toContain("5");
+  expect(ago(now - 3 * 3_600_000, now)).toContain("3");
+  expect(ago(now - 4 * 86_400_000, now)).toContain("4");
+});
+
+test("the coarse age of a state change uses fixed clock steps", () => {
   const now = 1_700_000_000_000;
   const fmt = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
   expect(ago(now, now)).toBe("just now");
