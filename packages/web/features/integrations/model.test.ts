@@ -2,11 +2,24 @@ import { expect, test } from "bun:test";
 
 import type { CatalogCategory, Integration, IntegrationTool } from "@tomte/contract/events";
 
-import { byCategory, health, listSections, needsAttention, toolGroups } from "./model.ts";
+import {
+  ago,
+  byCategory,
+  canProbe,
+  effort,
+  endpoint,
+  health,
+  host,
+  isOneClick,
+  listSections,
+  needsAttention,
+  policyCounts,
+  toolGroups,
+} from "./model.ts";
 
 const tool = (
   name: string,
-  kind: Partial<Pick<IntegrationTool, "readOnly" | "destructive">> = {},
+  kind: Partial<Pick<IntegrationTool, "readOnly" | "destructive" | "policy">> = {},
 ): IntegrationTool => ({
   name,
   description: "",
@@ -81,6 +94,8 @@ test("pausing hides a healthy connection but never a broken one", () => {
   expect(health(integration("A", { state: "connected", enabled: false }))).toBe("paused");
   expect(health(integration("A", { state: "failed", enabled: false }))).toBe("failed");
   expect(health(integration("A", { state: "needs-auth", enabled: false }))).toBe("needs-auth");
+  expect(health(integration("A", { state: "connected" }))).toBe("connected");
+  expect(health(integration("A"))).toBe("not-connected");
 });
 
 test("tools group as read, write, destructive, and empty groups drop out", () => {
@@ -119,4 +134,89 @@ test("built-ins to connect group by category in catalog order, and search filter
   ]);
   expect(groups("pages")).toEqual([["Productivity", ["Notion"]]]);
   expect(groups("issues")).toEqual([["Engineering", ["Linear", "Sentry"]]]);
+});
+
+test("connecting says how much work it is, and one click is only dynamic registration", () => {
+  expect(effort({ kind: "none" })).toBe("No sign-in");
+  expect(effort({ kind: "bearer" })).toBe("Token");
+  expect(effort({ kind: "bearer", ownClient: { appLabel: "App", steps: ["Create it"] } })).toBe(
+    "Token or own OAuth app",
+  );
+  expect(effort({ kind: "oauth", client: "dcr" })).toBe("One-click sign-in");
+  expect(
+    effort({ kind: "oauth", client: "own", ownClient: { appLabel: "App", steps: ["One", "Two"] } }),
+  ).toBe("Own OAuth app · 2 steps");
+  expect(isOneClick({ kind: "oauth", client: "dcr" })).toBe(true);
+  expect(isOneClick({ kind: "none" })).toBe(false);
+  expect(isOneClick({ kind: "bearer" })).toBe(false);
+});
+
+test("a probe is offered when connected, after a failure, or for a custom server with no sign-in", () => {
+  expect(canProbe(integration("A", { state: "connected" }))).toBe(true);
+  expect(canProbe(integration("A", { state: "failed" }))).toBe(true);
+  expect(
+    canProbe(integration("A", { state: "disconnected", catalogId: null, auth: { kind: "none" } })),
+  ).toBe(true);
+  expect(canProbe(integration("A", { state: "disconnected" }))).toBe(false);
+  expect(canProbe(integration("A", { state: "needs-auth" }))).toBe(false);
+});
+
+test("a server the host calls itself is named without an address", () => {
+  const google = integration("Google Calendar", {
+    transport: { type: "google", service: "google-calendar" },
+  });
+  expect([host(google), endpoint(google)]).toEqual(["Google", "Google's MCP server"]);
+  expect(host(integration("Notion"))).toBe("x.test");
+});
+
+test("the endpoint and host lines follow the transport", () => {
+  const stdio = integration("Local", {
+    transport: { type: "stdio", command: "npx", args: ["-y", "srv"], envKeys: ["TOKEN"] },
+  });
+  expect(endpoint(stdio)).toBe("npx -y srv TOKEN=•••");
+  expect(host(stdio)).toBe("npx");
+  expect(host(integration("Remote"))).toBe("x.test");
+  expect(host(integration("Bad", { transport: { type: "http", url: "not a url" } }))).toBe(
+    "not a url",
+  );
+});
+
+test("policies are counted per setting, also the ones no tool has", () => {
+  expect(policyCounts([tool("a"), tool("b"), { ...tool("c"), policy: "auto" }])).toEqual({
+    off: 0,
+    ask: 2,
+    auto: 1,
+  });
+});
+
+test("policy counts include every setting that appears on a tool", () => {
+  expect(
+    policyCounts([
+      tool("a", { policy: "off" }),
+      tool("b"),
+      tool("c", { policy: "auto" }),
+      tool("d"),
+    ]),
+  ).toEqual({ off: 1, ask: 2, auto: 1 });
+});
+
+test("the age of a state change grows from minutes to hours to days", () => {
+  const now = Date.now();
+  expect(ago(now - 59_000, now)).toBe("just now");
+  // A clock that ran ahead is not a time in the future.
+  expect(ago(now + 5_000, now)).toBe("just now");
+  expect(ago(now - 5 * 60_000, now)).toContain("5");
+  expect(ago(now - 3 * 3_600_000, now)).toContain("3");
+  expect(ago(now - 4 * 86_400_000, now)).toContain("4");
+});
+
+test("the coarse age of a state change uses fixed clock steps", () => {
+  const now = 1_700_000_000_000;
+  const fmt = new Intl.RelativeTimeFormat(undefined, { numeric: "auto" });
+  expect(ago(now, now)).toBe("just now");
+  expect(ago(now + 5_000, now)).toBe("just now");
+  expect(ago(now - 30_000, now)).toBe("just now");
+  expect(ago(now - 90_000, now)).toBe(fmt.format(-Math.round(90 / 60), "minute"));
+  expect(ago(now - 3_600_000, now)).toBe(fmt.format(-1, "hour"));
+  expect(ago(now - 86_400_000, now)).toBe(fmt.format(-1, "day"));
 });

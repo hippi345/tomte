@@ -60,12 +60,6 @@ async function start(hostFlags: string[] = []) {
       .query<{ state: string }, [string]>("SELECT state FROM external_events WHERE id = ?")
       .get(id)?.state;
   const delivered = new Map<string, number>();
-  /** The bot's status in the latest `bots` event the page saw. */
-  const statusOf = (botId: string) => {
-    const bots = page.events().filter((e) => e.type === "bots");
-    const latest = bots.at(-1) as { bots: { id: string; status: string }[] } | undefined;
-    return latest?.bots.find((b) => b.id === botId)?.status;
-  };
   const post = async (botId: string, p: Posted = {}) => {
     const { token } = (await (
       await host.ui("/api/bots/events-token", { botId })
@@ -90,7 +84,7 @@ async function start(hostFlags: string[] = []) {
     // The bot's turn on the event is over, so an answer starts a turn instead of queueing behind it.
     if (p.settle !== false)
       await host.until(
-        () => host.messagesOf(botId).length >= count && statusOf(botId) !== "working",
+        () => host.messagesOf(botId).length >= count && !host.server.isWorking(botId),
       );
     return id;
   };
@@ -287,7 +281,7 @@ describe("a button", () => {
     expect(t.edits(c)[0]!.params.text).toBe("auth-sso · Which database?\n\nHandled");
     expect(t.keyboard(t.edits(c)[0]!)).toEqual([]);
     // The transcript and the counts follow as for any answer.
-    expect(t.page.events().some((e) => e.type === "user" && e.text === OPTION)).toBe(true);
+    await t.host.until(() => t.page.events().some((e) => e.type === "user" && e.text === OPTION));
     await t.host.until(() => t.page.needsYou(botId) === 0);
   });
 
@@ -302,9 +296,9 @@ describe("a button", () => {
     expect(await t.press(c, "SQLite")).toContain("already handled");
     expect(await t.press(c, "Postgres")).toContain("already handled");
     await t.host.until(() => t.edits(c).length === 1);
-    expect(t.host.messagesOf(botId).filter((m) => m.startsWith("auth-sso · Which"))).toEqual([
-      OPTION,
-    ]);
+    const answers = () => t.host.messagesOf(botId).filter((m) => m.startsWith("auth-sso · Which"));
+    await t.host.until(() => answers().length > 0);
+    expect(answers()).toEqual([OPTION]);
     expect(t.edits(c)).toHaveLength(1);
   });
 

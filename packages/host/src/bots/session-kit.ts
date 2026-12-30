@@ -11,7 +11,7 @@ import type { MemoryScope } from "@tomte/contract/events";
 import { z } from "zod";
 
 import { VERSION } from "../harness/index.ts";
-import type { IntegrationsSource } from "../integrations/index.ts";
+import type { GoogleConfirmations, IntegrationsSource } from "../integrations/index.ts";
 import { ALWAYS_ASK_TOOLS } from "../waits/index.ts";
 import { appendMemory, readMemory, writeMemory, type MemoryPaths } from "./memory.ts";
 
@@ -35,6 +35,8 @@ export interface HostDelegate {
   ): Promise<PermissionResult>;
   /** False while nobody watches the session (a scheduled run). Absent means someone does. */
   attended?(): boolean;
+  /** Google's own approval requests for calls of its tools. Absent where they cannot be shown: such a call is then an error. */
+  confirmations?: GoogleConfirmations;
 }
 
 /** The CLI passes the id of the tool use that called an in-process MCP tool in the call's metadata. */
@@ -45,7 +47,7 @@ export function toolUseIdOf(extra: unknown): string | undefined {
   return typeof id === "string" ? id : undefined;
 }
 
-export const ASK_INSTRUCTIONS = [
+const ASK_INSTRUCTIONS = [
   "You are embedded in a local host application.",
   "When you need a decision or information from the user, call the mcp__host__ask_user tool instead of guessing.",
   "When you ask because of an external event delivered to you (an <<<EXTERNAL_EVENT ... id=ID ...>>> message), pass that ID as event_id so the user's answer closes the event.",
@@ -72,6 +74,25 @@ export function memorySections(memory: MemoryPaths): string {
   return (
     section("User memory (about the user)", memory.user) +
     section("Bot memory (how you operate)", memory.bot)
+  );
+}
+
+/**
+ * What a bot session's system prompt gets appended, whatever its harness: how to ask the user and keep memory, what the leased
+ * host servers and the integrations say about themselves, who the bot is, and the memory files as they are now.
+ */
+export function systemPromptAppend(o: {
+  leaseInstructions?: string | undefined;
+  integrationInstructions?: string | undefined;
+  persona?: string | undefined;
+  memory: MemoryPaths;
+}): string {
+  return (
+    `${ASK_INSTRUCTIONS}\n\n${MEMORY_INSTRUCTIONS}` +
+    (o.leaseInstructions ? `\n\n${o.leaseInstructions}` : "") +
+    (o.integrationInstructions ? `\n\n${o.integrationInstructions}` : "") +
+    (o.persona ? `\n\n${o.persona}` : "") +
+    memorySections(o.memory)
   );
 }
 

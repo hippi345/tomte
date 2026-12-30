@@ -30,9 +30,13 @@ export interface EventsWatch {
   hostStatus(): HostStatus | undefined;
 }
 
-/** One page's `/api/events` stream from now on, read as the events it was sent. `stop()` ends it. */
+/**
+ * One page's `/api/events` stream from now on, read as the events it was sent. `stop()` ends it. With `chatOf`, it resolves once the
+ * page holds that bot's whole chat, so events counted afterwards are new ones and not the replayed transcript.
+ */
 export async function watchEvents(
   host: Pick<HandoffHost, "clientUrl" | "authHeaders">,
+  { chatOf }: { chatOf?: string } = {},
 ): Promise<EventsWatch> {
   const abort = new AbortController();
   const res = await fetch(`${host.clientUrl}/api/events`, {
@@ -40,6 +44,8 @@ export async function watchEvents(
     headers: host.authHeaders,
   });
   const seen: PageEvent[] = [];
+  let shown = () => {};
+  const chatShown = new Promise<void>((resolve) => (shown = resolve));
   void (async () => {
     const reader = res.body!.getReader();
     let text = "";
@@ -50,12 +56,18 @@ export async function watchEvents(
         text += new TextDecoder().decode(r.value);
         const parts = text.split("\n\n");
         text = parts.pop() ?? "";
-        for (const p of parts) if (p.startsWith("data: ")) seen.push(...eventsOf(p.slice(6)));
+        for (const p of parts) {
+          if (!p.startsWith("data: ")) continue;
+          const events = eventsOf(p.slice(6));
+          seen.push(...events);
+          if (events[0]?.type === "chat" && events[0].botId === chatOf) shown();
+        }
       }
     } catch {
       // The test ended the stream.
     }
   })();
+  if (chatOf !== undefined) await chatShown;
   return {
     stop: () => abort.abort(),
     events: () => [...seen],
@@ -86,4 +98,25 @@ export async function watchEvents(
       (seen.filter((e) => e.type === "host-status").at(-1) as { status: HostStatus } | undefined)
         ?.status,
   };
+}
+
+/**
+ * What a page connecting now is sent, up to when `enough` holds: by default the open bot's chat, the last of what every page is sent
+ * on connecting. With no bot open there is no chat, so pass what to wait for.
+ */
+export async function pageEvents(
+  host: Pick<HandoffHost, "clientUrl" | "authHeaders">,
+  enough = (events: PageEvent[]) => events.some((e) => e.type === "chat"),
+): Promise<PageEvent[]> {
+  const page = await watchEvents(host);
+  try {
+    const deadline = Date.now() + 4000;
+    while (!enough(page.events())) {
+      if (Date.now() >= deadline) throw new Error("the page was not sent what the test waits for");
+      await Bun.sleep(5);
+    }
+    return page.events();
+  } finally {
+    page.stop();
+  }
 }
