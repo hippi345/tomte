@@ -46,6 +46,8 @@ import {
   combineLeases,
   VERSION,
   createClaudeAccess,
+  createHarnessCatalogs,
+  resolveAntigravity,
   type HostServersSource,
   type ResolvedCli,
 } from "../harness/index.ts";
@@ -131,12 +133,14 @@ export interface HostServerOptions {
   frontIdleMs?: number;
   /** How often the absence check runs; an hour when omitted. */
   absenceCheckMs?: number;
-  /** The locked tools (`mcp__<server>__<tool>`) in place of the built-in definitions' own; tests inject them. */
+  /** The locked tools (`mcp__<server>__<tool>`) in place of the Google services' own; tests inject them. */
   lockedTools?: ReadonlySet<string>;
-  /** Where the host reaches Google (sign-in, tokens, the Gmail API); Google's own endpoints for any left out. Tests and smokes point them at a fake. */
+  /** Where the host reaches Google (sign-in, tokens, the hosted MCP servers); Google's own endpoints for any left out. Tests and smokes point them at a fake. */
   google?: Partial<GoogleEndpoints>;
   /** How often the Claude sign-in is checked when nothing else asks; 10 minutes when omitted. */
   claudeRecheckMs?: number;
+  /** The Antigravity CLI (`agy`) bots run on; looked up on the login shell's `PATH` (or `AGY_PATH`) whenever needed when omitted. Tests point it at a fake ACP agent. */
+  antigravityCli?: string;
   /** The update helper's configuration file, how often the release feed is asked and the HTTP client it uses; the real ones when omitted. Tests point them at a fake release directory. */
   upkeep?: Pick<
     UpkeepOptions,
@@ -377,6 +381,13 @@ export async function createHostServer(o: HostServerOptions): Promise<HostServer
     snapshot: (path) => snapshotDatabase(db, path),
     ...upkeepOptions,
   });
+  const antigravity = o.antigravityCli === undefined ? resolveAntigravity : () => o.antigravityCli;
+  const harnesses = createHarnessCatalogs({
+    claude,
+    cli,
+    antigravity,
+    log: (l) => console.error(l),
+  });
   const hostStatus = createHostStatus({ config: o.config, claude, upkeep });
   claude.onChange(() => broadcast(hostStatus.event()));
   upkeep.onChange(() => broadcast(hostStatus.event()));
@@ -401,6 +412,8 @@ export async function createHostServer(o: HostServerOptions): Promise<HostServer
     dataRoot,
     cli,
     claude,
+    antigravity,
+    harnesses,
     db,
     integrations,
     ...(o.frontIdleMs !== undefined && { frontIdleMs: o.frontIdleMs }),
@@ -556,6 +569,8 @@ export async function createHostServer(o: HostServerOptions): Promise<HostServer
     dataRoot,
     cli,
     claude,
+    antigravity,
+    harnesses,
     upkeep,
     config: o.config,
     db,

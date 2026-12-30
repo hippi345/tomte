@@ -156,6 +156,19 @@ export const ServerEvent = z.discriminatedUnion("type", [
     /** The card's buttons, the main one first; answering one sends its `id` to `/api/answer`. */
     actions: z.array(WaitAction),
   }),
+  /**
+   * Google itself asks for the owner's approval of one call of its tool. `message` is Google's Markdown and can quote other people's
+   * text; `input` is the call's input as JSON. Answered through `/api/answer` and closed by `answered`, as an `approve` is.
+   */
+  z.object({
+    type: z.literal("google_confirmation"),
+    id: z.string(),
+    tool: z.string(),
+    question: z.string(),
+    message: z.string(),
+    input: z.string(),
+    actions: z.array(WaitAction),
+  }),
   z.object({ type: z.literal("answered"), id: z.string(), value: z.string() }),
   /** A question linked to an external event can no longer be answered, because its turn ended; the card stops offering answers. */
   z.object({ type: z.literal("ask_expired"), id: z.string() }),
@@ -262,16 +275,24 @@ export type BotBrowserSettings = z.infer<typeof BotBrowserSettings>;
 export const ChatMode = z.enum(["standard", "background_tasks"]);
 export type ChatMode = z.infer<typeof ChatMode>;
 
-/** The models a bot can run on, as the Claude CLI's aliases name them. */
-export const BotModel = z.enum(["opus", "sonnet", "haiku"]);
-export type BotModel = z.infer<typeof BotModel>;
+/**
+ * The harnesses a bot can run on: the agent CLI the host drives through an adapter. `claude` is Claude Code; `antigravity` is
+ * Google's Antigravity CLI (`agy`), driven over the Agent Client Protocol.
+ */
+export const HarnessId = z.enum(["claude", "antigravity"]);
+export type HarnessId = z.infer<typeof HarnessId>;
 
-/** The reasoning effort levels a bot can run at; the Claude Agent SDK's `EffortLevel`. */
+/** The models a Claude bot can run on, as the Claude CLI's aliases name them. */
+export const ClaudeModel = z.enum(["opus", "sonnet", "haiku"]);
+export type ClaudeModel = z.infer<typeof ClaudeModel>;
+
+/** The reasoning effort levels a Claude bot can run at; the Claude Agent SDK's `EffortLevel`. */
 export const EffortLevel = z.enum(["low", "medium", "high", "xhigh", "max"]);
 export type EffortLevel = z.infer<typeof EffortLevel>;
 
-/** The model and effort a bot runs on until the user picks others. */
-export const DEFAULT_MODEL: BotModel = "sonnet";
+/** What a new bot runs on until the user picks otherwise. */
+export const DEFAULT_HARNESS: HarnessId = "claude";
+export const DEFAULT_MODEL: ClaudeModel = "sonnet";
 export const DEFAULT_EFFORT: EffortLevel = "medium";
 
 /** A specialized agent: a chain of Claude Code sessions (`sessions`, newest last) plus its own memory. */
@@ -284,9 +305,15 @@ export const Bot = z.object({
   lastActive: z.number(),
   sessions: z.array(z.string()),
   chatMode: ChatMode,
-  /** What the bot's standard turns run on; in background-tasks mode, what its background tasks run on (the front's replies always come from a fast model). */
-  model: BotModel,
-  effort: EffortLevel,
+  /** The harness the bot's sessions run on. Switching it starts a new session: a harness cannot resume another's. */
+  harness: HarnessId,
+  /**
+   * What the bot's standard turns run on, as its harness's catalog names it (`HarnessCatalog.models`); in background-tasks mode, what
+   * its background tasks run on (the front's replies always come from a fast model).
+   */
+  model: z.string().min(1),
+  /** The reasoning effort, one of the model's `efforts`; kept but unused while the model has none. */
+  effort: z.string().min(1),
   /** The owner's Chief of Staff: a prompt section and nothing else. At most one bot has it (`setChiefOfStaff`). */
   chiefOfStaff: z.boolean(),
   browser: BotBrowserSettings,
@@ -464,12 +491,19 @@ export const ToolPolicy = z.enum(["off", "ask", "auto"]);
 export type ToolPolicy = z.infer<typeof ToolPolicy>;
 export const ConnState = z.enum(["disconnected", "connected", "needs-auth", "failed"]);
 export type ConnState = z.infer<typeof ConnState>;
+/** A Google service the host reaches at Google's hosted MCP server; also its catalog id, its integration's name and its MCP server name. */
+export const GoogleService = z.enum([
+  "gmail",
+  "google-calendar",
+  "google-drive",
+  "google-docs",
+  "google-sheets",
+]);
+export type GoogleService = z.infer<typeof GoogleService>;
 /**
- * `skillsDir`: absolute path of a local folder of skills; custom integrations only. A `builtin` transport is a server the host
- * itself runs in process, named by the service it speaks for.
+ * `skillsDir`: absolute path of a local folder of skills; custom integrations only. A `google` transport is one of Google's hosted
+ * servers, which the host calls itself: the Claude CLI gets an in-process server in its place and never the sign-in.
  */
-export const BuiltinService = z.enum(["gmail"]);
-export type BuiltinService = z.infer<typeof BuiltinService>;
 export const IntegrationTransport = z.union([
   z.object({
     type: z.enum(["http", "sse"]),
@@ -484,15 +518,19 @@ export const IntegrationTransport = z.union([
     skillsDir: z.string().exactOptional(),
   }),
   z.object({
-    type: z.literal("builtin"),
-    service: BuiltinService,
+    type: z.literal("google"),
+    service: GoogleService,
     skillsDir: z.string().exactOptional(),
   }),
 ]);
 export type IntegrationTransport = z.infer<typeof IntegrationTransport>;
-/** An OAuth client the user registers with the provider, because the provider rejects dynamic registration. */
+/**
+ * An OAuth client the user registers with the provider, because the provider rejects dynamic registration. `setupUrl` is the
+ * provider's page where the steps start.
+ */
 export const OwnClient = z.object({
   appLabel: z.string(),
+  setupUrl: z.string().exactOptional(),
   steps: z.array(z.string()),
   scope: z.string().exactOptional(),
 });
@@ -524,7 +562,7 @@ export const IntegrationTool = z.object({
   readOnly: z.boolean(),
   destructive: z.boolean(),
   policy: ToolPolicy,
-  /** Computed from the built-in integration's definition, never stored: a locked tool always asks, so its policy is Ask or Off. */
+  /** Computed from the Google service's tool table, never stored: a locked tool always asks, so its policy is Ask or Off. */
   locked: z.boolean(),
   lastSeen: z.number(),
 });
