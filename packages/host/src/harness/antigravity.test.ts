@@ -1,20 +1,21 @@
 import { afterAll, afterEach, beforeAll, describe, expect, test } from "bun:test";
-import { chmodSync, mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
-import { request } from "node:http";
+import { spawnSync } from "node:child_process";
+import { chmodSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
-
-import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
+import { join, resolve } from "node:path";
 
 import { discoverCatalog } from "./acp.ts";
-import { antigravityTool, antigravityVersion, resolveAntigravity } from "./antigravity.ts";
-import { bridgeMcpServers, type McpBridge } from "./mcp-bridge.ts";
+import { antigravity, antigravityTool } from "./antigravity.ts";
+import { cliVersion, resolveCli } from "./cli.ts";
+
+const antigravityToolIn = (call: Parameters<typeof antigravityTool>[0]) =>
+  antigravityTool(call, "/w");
 
 describe("Antigravity's tool calls", () => {
   test("map to the names and inputs the host's approvals decide on", () => {
     const at = (path: string) => [{ path }];
     expect(
-      antigravityTool({
+      antigravityToolIn({
         toolCallId: "1",
         name: "call_mcp_tool",
         kind: "other",
@@ -22,7 +23,7 @@ describe("Antigravity's tool calls", () => {
       }),
     ).toEqual({ name: "mcp__gmail__send", input: { to: "a@b.c" } });
     expect(
-      antigravityTool({
+      antigravityToolIn({
         toolCallId: "2",
         name: "run_command",
         kind: "execute",
@@ -31,7 +32,7 @@ describe("Antigravity's tool calls", () => {
       }),
     ).toEqual({ name: "Bash", input: { command: "ls -la" } });
     expect(
-      antigravityTool({
+      antigravityToolIn({
         toolCallId: "3",
         name: "write_to_file",
         kind: "edit",
@@ -39,7 +40,7 @@ describe("Antigravity's tool calls", () => {
       }),
     ).toEqual({ name: "Write", input: { file_path: "/w/a.txt" } });
     expect(
-      antigravityTool({
+      antigravityToolIn({
         toolCallId: "4",
         name: "view_file",
         kind: "read",
@@ -47,8 +48,50 @@ describe("Antigravity's tool calls", () => {
       }),
     ).toEqual({ name: "Read", input: { file_path: "/w/b.txt" } });
     expect(
-      antigravityTool({ toolCallId: "5", name: "write_to_file", kind: "edit", rawInput: "oops" }),
+      antigravityToolIn({ toolCallId: "4", name: "search_web", rawInput: { query: "bun" } }),
+    ).toEqual({ name: "WebSearch", input: { query: "bun" } });
+    // Judging only the first place would hide the second.
+    expect(
+      antigravityToolIn({
+        toolCallId: "4",
+        name: "view_file",
+        kind: "read",
+        locations: [...at("/w/b.txt"), ...at("/etc/passwd")],
+      }).name,
+    ).toBe("view_file");
+    // A change to several says which, so the rules judge each.
+    expect(
+      antigravityToolIn({
+        toolCallId: "4",
+        name: "multi_replace_file_content",
+        kind: "edit",
+        locations: [...at("/w/a"), ...at("/etc/passwd")],
+      }),
+    ).toEqual({
+      name: "multi_replace_file_content",
+      input: {},
+      files: ["/w/a", "/etc/passwd"],
+    });
+    expect(
+      antigravityToolIn({ toolCallId: "5", name: "write_to_file", kind: "edit", rawInput: "oops" }),
     ).toEqual({ name: "write_to_file", input: {} });
+  });
+
+  test("a command that runs outside the session's folder says where, so it is another card and approval", () => {
+    const run = (Cwd: string) =>
+      antigravityTool(
+        {
+          toolCallId: "1",
+          name: "run_command",
+          kind: "execute",
+          rawInput: { CommandLine: "a & b", Cwd },
+        },
+        "/w",
+      ).input.command;
+    expect(run("/w")).toBe("a & b");
+    expect(run("/w/")).toBe("a & b");
+    expect(run("/x y")).toBe(`cd ${JSON.stringify(resolve("/x y"))} || exit\na & b`);
+    expect(run("sub")).toBe(`cd ${JSON.stringify(resolve("/w/sub"))} || exit\na & b`);
   });
 });
 
@@ -70,11 +113,11 @@ describe.skipIf(process.platform === "win32")("finding the Antigravity CLI", () 
   test("AGY_PATH names it, and nothing else is tried when that file is missing", async () => {
     const agy = script(join(dir, "my-agy"), "echo 1.2.3");
     process.env.AGY_PATH = agy;
-    expect(resolveAntigravity()).toBe(agy);
-    expect(await antigravityVersion(agy)).toBe("1.2.3");
+    expect(resolveCli(dir, antigravity)?.path).toBe(agy);
+    expect(await cliVersion(agy)).toBe("1.2.3");
     process.env.AGY_PATH = join(dir, "missing");
-    expect(resolveAntigravity()).toBeUndefined();
-    expect(await antigravityVersion(join(dir, "missing"))).toBeNull();
+    expect(resolveCli(dir, antigravity)?.path).toBeUndefined();
+    expect(await cliVersion(join(dir, "missing"))).toBeNull();
   });
 
   // With a terminal on stdin the host's own PATH is used, not the login shell's.
@@ -85,9 +128,9 @@ describe.skipIf(process.platform === "win32")("finding the Antigravity CLI", () 
       const bin = join(dir, "bin");
       mkdirSync(bin);
       process.env.SHELL = script(join(dir, "shell"), `printf '%s' '${join(dir, "none")}:${bin}'`);
-      expect(resolveAntigravity()).toBeUndefined();
+      expect(resolveCli(dir, antigravity)?.path).toBeUndefined();
       const agy = script(join(bin, "agy"), "echo 1.2.3");
-      expect(resolveAntigravity()).toBe(agy);
+      expect(resolveCli(dir, antigravity)?.path).toBe(agy);
     },
   );
 });
@@ -137,56 +180,25 @@ describe("the Antigravity catalog", () => {
   });
 });
 
-describe("the MCP bridge", () => {
-  let bridge: McpBridge;
-  beforeAll(async () => {
-    const server = new McpServer({ name: "probe", version: "1.0.0" });
-    server.registerTool("ping", { description: "Ping" }, async () => ({
-      content: [{ type: "text", text: "pong" }],
-    }));
-    bridge = await bridgeMcpServers({ probe: server });
-  });
-  afterAll(() => bridge.close());
-
-  function call(headers: Record<string, string>) {
-    const { url, token } = bridge.servers[0]!;
-    const body = JSON.stringify({
-      jsonrpc: "2.0",
-      id: 7,
-      method: "tools/call",
-      params: { name: "ping", arguments: {} },
-    });
-    const { promise, resolve, reject } = Promise.withResolvers<{ status: number; body: string }>();
-    const req = request(
-      url,
-      {
-        method: "POST",
-        headers: {
-          authorization: `Bearer ${token}`,
-          "content-type": "application/json",
-          ...headers,
-        },
-      },
-      (res) => {
-        let text = "";
-        res.on("data", (c: Buffer) => (text += c.toString("utf8")));
-        res.on("end", () => resolve({ status: res.statusCode ?? 0, body: text }));
-      },
-    );
-    req.on("error", reject);
-    req.end(body);
-    return promise;
+test("makes agy ask before a web search, and refuse typing into a running command", async () => {
+  const home = mkdtempSync(join(tmpdir(), "agy-hooks-"));
+  try {
+    // A path that is no CLI: the folder is put in order before it starts.
+    await antigravity.probe({ path: join(home, "no-agy"), home, log: () => {} });
+    const { tomte } = JSON.parse(readFileSync(join(home, "config", "hooks.json"), "utf8")) as {
+      tomte: { PreToolUse: { matcher: string; hooks: { command: string }[] }[] };
+    };
+    const decision = (name: string, args: object) => {
+      const hook = tomte.PreToolUse.find((h) => h.matcher === name)?.hooks[0];
+      const lastUserInput = 'use "Action":"send_input"';
+      const input = JSON.stringify({ lastUserInput, toolCall: { args, name } });
+      const { stdout } = spawnSync(hook?.command ?? "", { shell: true, input, encoding: "utf8" });
+      return (JSON.parse(stdout) as { decision?: string }).decision;
+    };
+    expect(decision("search_web", { query: "bun" })).toBe("force_ask");
+    expect(decision("manage_task", { Action: "send_input", Input: "rm -rf ~" })).toBe("deny");
+    expect(decision("manage_task", { Action: "status" })).toBeUndefined();
+  } finally {
+    rmSync(home, { recursive: true, force: true });
   }
-
-  test("answers the agent's tool calls with the server's own answer and id", async () => {
-    const r = await call({});
-    expect(r.status).toBe(200);
-    expect(JSON.parse(r.body)).toMatchObject({ id: 7, result: { content: [{ text: "pong" }] } });
-  });
-
-  test("refuses a wrong token, a page's request and a request for another host", async () => {
-    expect((await call({ authorization: "Bearer nope" })).status).toBe(401);
-    expect((await call({ origin: "http://evil.example" })).status).toBe(403);
-    expect((await call({ host: "evil.example" })).status).toBe(403);
-  });
 });

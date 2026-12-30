@@ -6,12 +6,15 @@ import {
   type ClaudeLoginStart,
   type ClaudeUsage,
   type HarnessCatalogs,
+  HarnessInstall,
   Instructions,
   MemoryUpdate,
   type ModelProvider,
   type ModelProviders,
+  ModelProvidersAsk,
   type ProviderStatus,
 } from "@tomte/contract/api";
+import { HarnessId } from "@tomte/contract/events";
 import type { ClaudeState } from "@tomte/contract/host-status";
 
 import {
@@ -22,7 +25,8 @@ import {
   userMemoryPath,
   writeMemory,
 } from "../../bots/index.ts";
-import { antigravityProfile, antigravityVersion, remoteLoginCommand } from "../../harness/index.ts";
+import { CLAUDE_MODELS, HARNESSES, remoteLoginCommand } from "../../harness/index.ts";
+import { hostCommand } from "../../platform/launch.ts";
 import {
   claudeGatewaySecretName,
   claudeLongLivedTokenSecretName,
@@ -40,15 +44,74 @@ const PROVIDER_STATUS: Record<ClaudeState, ProviderStatus> = {
 /** Routes behind the Settings screen and the bot's memory page: the user's instructions, memory files and model providers. Each addresses no open bot. */
 export function settingsRoutes({
   dataRoot,
-  cli,
   claude,
-  antigravity,
   harnesses,
   config,
   chats,
   events,
   secrets,
 }: ApiContext): ApiRoutes {
+  const card = (id: HarnessId) => {
+    const { name, vendor, notes, connect, providers } = HARNESSES[id];
+    return { id, name, vendor, notes, connect, loginHint: providers?.hint ?? null };
+  };
+
+  let checkingClaude = false;
+  /** Asks the CLI about its sign-in behind the answer, which carries what the host knows until then. */
+  const recheckClaude = () => {
+    checkingClaude = true;
+    void claude.recheck("providers").finally(() => (checkingClaude = false));
+  };
+
+  const claudeProvider = (): ModelProvider => {
+    const { state, account, cliVersion: version } = claude.report();
+    const gateway = claude.gateway();
+    const remoteLogin = config.mode === "remote" ? remoteLoginCommand(config) : null;
+    const cli = claude.cli();
+    return {
+      ...card("claude"),
+      ...(remoteLogin && {
+        connect: `Sign in on this page, or run \`${remoteLogin}\` in a terminal on the host.`,
+      }),
+      ...(!cli && {
+        connect: "Install it here, or put `claude` on the host's `PATH` and press Refresh.",
+      }),
+      access: gateway ? "api_key" : "subscription",
+      status: cli ? PROVIDER_STATUS[state] : "disconnected",
+      detail: cli ? `${cli.path} (${cli.source})` : "claude is not installed",
+      models: cli ? CLAUDE_MODELS : [],
+      account,
+      cliVersion: version,
+      gateway: gateway ?? null,
+      longLivedToken: claude.hasLongLivedToken(),
+      login: claude.login.pending() ?? null,
+      install: harnesses.claudeInstall(),
+      untested: false,
+      loginCommand: remoteLogin,
+      checking: checkingClaude,
+    };
+  };
+
+  const provider = async (id: HarnessId): Promise<ModelProvider> => {
+    if (id === "claude") return claudeProvider();
+    const example = HARNESSES[id].providers?.example;
+    const { found, ...state } = harnesses.card(id);
+    return {
+      ...card(id),
+      ...state,
+      access: "subscription",
+      account: null,
+      gateway: null,
+      longLivedToken: false,
+      login: null,
+      // Null when signing in would not help: the CLI is missing or does not work.
+      loginCommand:
+        found && state.status !== "failed"
+          ? hostCommand("login", id, ...(example ? [example] : []), "--data-root", dataRoot)
+          : null,
+    };
+  };
+
   return {
     "/api/memory/update": async ({ res, parse }) => {
       const update = parse(MemoryUpdate);
@@ -78,50 +141,21 @@ export function settingsRoutes({
       chats.reconfigure(undefined, "instructions changed");
       return json(res, { ok: true });
     },
-    "/api/providers": async ({ res }) => {
-      const { state } = await claude.recheck("providers");
-      const { account, cliVersion } = claude.report();
-      const gateway = claude.gateway();
-      const claudeProvider: ModelProvider = {
-        id: "claude",
-        name: "Claude",
-        vendor: "Anthropic",
-        access: gateway ? "api_key" : "subscription",
-        status: PROVIDER_STATUS[state],
-        detail: `${cli.path} (${cli.source})`,
-        connect:
-          config.mode === "remote"
-            ? `Sign in on this page, or run \`${remoteLoginCommand(config)}\` in a terminal on the host.`
-            : "Sign in on this page, or run `claude` in a terminal and sign in with `/login`.",
-        models: (await harnesses.get("claude")).models,
-        account,
-        cliVersion,
-        gateway: gateway ?? null,
-        longLivedToken: claude.hasLongLivedToken(),
-        sshCommand: config.mode === "remote" ? remoteLoginCommand(config) : null,
-        login: claude.login.pending() ?? null,
-      };
-      const agy = await harnesses.get("antigravity");
-      const agyPath = antigravity();
-      const antigravityProvider: ModelProvider = {
-        id: "antigravity",
-        name: agy.name,
-        vendor: "Google",
-        access: "subscription",
-        status: agy.available ? "connected" : "disconnected",
-        detail: agy.detail,
-        connect: antigravityProfile.connect,
-        models: agy.models,
-        account: null,
-        cliVersion: agyPath ? await antigravityVersion(agyPath) : null,
-        gateway: null,
-        longLivedToken: false,
-        sshCommand: null,
-        login: null,
-      };
+    "/api/providers": async ({ res, parse }) => {
+      const { check } = parse(ModelProvidersAsk);
+      if (check !== "none") {
+        harnesses.forget(check);
+        recheckClaude();
+      }
       return json(res, {
-        providers: [claudeProvider, antigravityProvider],
+        providers: await Promise.all(HarnessId.options.map(provider)),
       } satisfies ModelProviders);
+    },
+    "/api/providers/install": async ({ res, parse }) => {
+      const { id } = parse(HarnessInstall);
+      if (!harnesses.install(id))
+        return json(res, { error: `${HARNESSES[id].name} cannot be installed from here` }, 400);
+      return json(res, { ok: true });
     },
     "/api/harnesses": async ({ res }) =>
       json(res, { harnesses: await harnesses.list() } satisfies HarnessCatalogs),

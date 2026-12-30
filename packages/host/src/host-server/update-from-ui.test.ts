@@ -17,6 +17,17 @@ import { ChannelLinkCodeResponse } from "@tomte/contract/api";
 import { UPDATING } from "@tomte/contract/update";
 
 import { VERSION } from "../harness/index.ts";
+import {
+  backgroundTasksBot,
+  calls,
+  frontCalls,
+  say,
+  startsTask,
+  taskDoes,
+  tasksHeard,
+  tasksOf,
+} from "../testing/background-tasks.ts";
+import { defined } from "../testing/defined.ts";
 import { startFakeReleaseFeed, type FakeReleaseFeed } from "../testing/fake-release-feed.ts";
 import { fakeTelegram, type FakeTelegram } from "../testing/fake-telegram.ts";
 import { startHandoffHost, type HandoffHost } from "../testing/test-host.ts";
@@ -322,6 +333,38 @@ test("a rollback to a version that opens this database is offered, drains and go
   expect(await late.json()).toEqual({ error: UPDATING });
 });
 
+test("a drain waits for a task whose card is open, and the owner's answer lets it end", async () => {
+  const { h, w, run } = await startUpdated({ running: 9, previous: 9, snapshot: true });
+  await h.until(() => w.hostStatus()?.rollbackTo === "0.0.1");
+  const bot = await backgroundTasksBot(h);
+  const cards = await watchEvents(h);
+  const asks = [
+    startsTask("compare plans", { agent: "worker" }),
+    taskDoes("compare plans", [calls("ask_user", { question: "Which plan?" }, "host")]),
+  ];
+  h.loopScript(...asks);
+  await say(h, "compare plans");
+  await h.until(() => cards.events().some((e) => e.type === "ask"));
+  const id = await tasksOf(h, bot).running("compare plans");
+  // The restart leaves the card with no call that waits for it; told to go on, the task ends its turn and waits for the answer.
+  await h.restart();
+  h.loopScript(
+    ...asks,
+    frontCalls("go on", "steer_task", { id, instruction: "What you can." }),
+    { match: "What you can.", steps: [{ result: "I wait for the answer." }] },
+    { match: "Team", steps: [{ result: "The Team plan it is." }] },
+  );
+  await say(h, "go on");
+  await h.until(() => tasksOf(h, bot).status("compare plans") === "running");
+  await h.until(() => tasksHeard(h, bot).some((t) => t.text.includes("What you can.")));
+  await run({ op: "rollback", when: "idle", restoreSnapshot: false });
+
+  const card = String(cards.events().find((e) => e.type === "ask")?.id);
+  expect((await h.ui("/api/answer", { id: card, value: "Team" })).status).toBe(200);
+  await h.until(() => tasksOf(h, bot).status("compare plans") === "done");
+  cards.stop();
+});
+
 test("a refused rollback is a problem in its own wording until it is dismissed", async () => {
   const { h, w, updates, run } = await startUpdated({ running: 9, previous: 9, snapshot: false });
   await run({ op: "rollback", when: "now", restoreSnapshot: false });
@@ -375,4 +418,72 @@ test("an earlier version that cannot open the database is not offered without it
   expect(w.hostStatus()?.rollbackTo).toBeUndefined();
   expect(w.hostStatus()?.restoreTo).toBeUndefined();
   expect((await run({ op: "rollback", when: "now", restoreSnapshot: true })).status).toBe(409);
+});
+
+/** Lets `start`'s turn end, leaves a card that no call waits for any more, and holds a turn again so that an update drains. */
+async function drainingWithCard(card: (h: HandoffHost, busy: string) => Promise<void>) {
+  const started = await start();
+  const { h, bot, update, run } = started;
+  h.release();
+  await h.until(() => !h.server.isWorking(bot));
+  await card(h, bot);
+  const open = () =>
+    h.db.query<{ id: string }, []>("SELECT id FROM human_waits WHERE state = 'open'").get();
+  await h.until(() => open() !== null);
+  const id = defined(open() ?? undefined).id;
+  h.stopAsking();
+  watcher?.stop();
+  await h.restart();
+  watcher = await watchEvents(h);
+  const w = watcher;
+  await h.until(() => w.hostStatus()?.update?.status === "available");
+  h.hold();
+  expect((await h.ui("/api/open", { botId: bot })).status).toBe(200);
+  const before = h.messagesOf(bot).length;
+  await say(h, "work again");
+  await h.until(() => h.messagesOf(bot).length === before + 1);
+  await run({ op: "apply", when: "idle" });
+  await h.until(() => w.hostStatus()?.update?.status === "draining");
+  expect(update()).toBeDefined();
+  return { ...started, id };
+}
+
+test("a card answered while an update drains reaches the bot after the update replaced the host", async () => {
+  const { h, bot, id } = await drainingWithCard(async (h) => {
+    h.askOnMessage("Which branch?");
+    await say(h, "ship it");
+  });
+  const outcomes = () =>
+    h.messagesOf(bot).filter((t) => t.includes(`<human-wait-result id="${id}">`));
+  expect((await h.ui("/api/answer", { id, value: "release" })).status).toBe(200);
+  expect(outcomes()).toEqual([]);
+
+  await h.restart();
+  h.release();
+  await h.until(() => outcomes().length === 1);
+  expect(outcomes()[0]).toContain('"Which branch?": release');
+});
+
+test("a task's answer held while an update drains goes to the task, not the front, once the drain is cancelled", async () => {
+  const GOAL = "tidy the invoices";
+  let tasks = "";
+  const { h, id, run } = await drainingWithCard(async (h) => {
+    tasks = await backgroundTasksBot(h);
+    h.loopScript(
+      startsTask(GOAL, { agent: "worker" }),
+      taskDoes(GOAL, [calls("ask_user", { question: "Which folder?" }, "host")]),
+    );
+    await say(h, GOAL);
+  });
+  const given = () => tasksHeard(h, tasks).filter((t) => t.text.includes("ZANZIBAR"));
+  expect((await h.ui("/api/answer", { id, value: "ZANZIBAR" })).status).toBe(200);
+  expect(given()).toEqual([]);
+
+  await run({ op: "cancel" });
+  h.release();
+  await h.until(() => tasksOf(h, tasks).status(GOAL) === "done");
+  expect(given()).toHaveLength(1);
+  expect(h.messagesOf(tasks).filter((t) => t.includes(`<human-wait-result id="${id}">`))).toEqual(
+    [],
+  );
 });

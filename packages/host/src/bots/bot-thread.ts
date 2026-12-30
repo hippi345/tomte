@@ -1,6 +1,12 @@
-import type { ClaudeAccess, HostServersSource, ResolvedCli } from "../harness/index.ts";
+import type {
+  ClaudeAccess,
+  HarnessDirectory,
+  HostServersSource,
+  TurnEvent,
+  TurnUsage,
+} from "../harness/index.ts";
 import type { IntegrationsSource } from "../integrations/index.ts";
-import type { TurnUsage, UsageMeter } from "./usage.ts";
+import type { UsageMeter } from "./usage.ts";
 
 /** What every bot thread the host opens shares, whether in a chat or in a headless routine run. */
 export interface ThreadEnv {
@@ -8,11 +14,12 @@ export interface ThreadEnv {
   cwd: string;
   /** Where bots, their memory and the user memory live. */
   dataRoot: string;
-  cli: ResolvedCli;
   /** The environment and sign-in every Claude CLI child runs with. */
   claude: ClaudeAccess;
-  /** Where the Antigravity CLI (`agy`) is; undefined while it is not installed. Read whenever an Antigravity session opens. */
-  antigravity: () => string | undefined;
+  /** Where the CLIs of the other harnesses are; asked whenever a session opens. */
+  harnesses: Pick<HarnessDirectory, "path" | "recheck" | "state">;
+  /** How long an MCP call may wait for the owner before what it asks is parked, on a harness that limits calls; the harness's own time when omitted. */
+  parkAfterMs?: number | undefined;
   integrations: IntegrationsSource;
   hostServers: HostServersSource;
   /** Extra environment variables for the agent CLI of one bot, such as where it posts external events. Read whenever a session opens. */
@@ -24,14 +31,6 @@ export interface ThreadEnv {
   /** Sees every result of every thread, to tell each turn's usage from the session's running totals. */
   meter: UsageMeter;
 }
-
-/** What a turn shows while it runs: a new block of text and its pieces, a tool call, a compaction of the context. */
-export type TurnEvent =
-  | { type: "text_start" }
-  | { type: "delta"; text: string }
-  /** `input` is the call's input as JSON. */
-  | { type: "tool"; name: string; input: string }
-  | { type: "compacted"; trigger: "manual" | "auto"; preTokens: number };
 
 export interface TurnResult {
   text: string;
@@ -46,6 +45,8 @@ export interface TurnResult {
  */
 export interface BotThread {
   readonly sessionId: string;
+  /** The harness's own id of the session; undefined until it was first opened. */
+  readonly nativeId: string | undefined;
   /** True while the agent CLI is running. */
   readonly isLive: boolean;
   /** Runs one turn; rejects with the turn's failure, a `TurnError` when it ended in one. */

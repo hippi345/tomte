@@ -14,7 +14,9 @@ import {
   touchBot,
   userMemoryPath,
 } from "../bots/index.ts";
+import { startsTask } from "../testing/background-tasks.ts";
 import { defined } from "../testing/defined.ts";
+import { claudeIn, settledProviders } from "../testing/providers.ts";
 import { startHandoffHost, type HandoffHost } from "../testing/test-host.ts";
 import { watchEvents } from "../testing/watch-events.ts";
 
@@ -46,11 +48,11 @@ const profile = (botId: string, body: object = {}) =>
   });
 const promptOf = (n: number) => defined(host.launches()[n], `launch ${n}`).appendSystemPrompt ?? "";
 
-/** Opens the bot, sends a message and waits until its turn has been delivered. */
+/** Opens the bot, sends a message and waits until its turn has been delivered; a task it starts can add the next message at once. */
 async function chatWith(botId: string, text: string, delivered: number) {
   expect((await host.ui("/api/open", { botId })).status).toBe(200);
   expect((await host.ui("/api/send", { text })).status).toBe(200);
-  await host.until(() => host.messagesOf(botId).length === delivered);
+  await host.until(() => host.messagesOf(botId).length >= delivered);
 }
 
 describe("bot profile", () => {
@@ -216,27 +218,39 @@ describe("instructions", () => {
     );
   });
 
-  test("reach a background-tasks bot's front and its worker", async () => {
+  test("reach a background-tasks bot's front and its workers", async () => {
     await host.ui("/api/instructions/update", { text: "Always answer in Polish." });
     const id = host.createBot("Dev");
     setChatMode(host.dataRoot, id, "background_tasks");
-    host.loopScript({ steps: [] });
+    host.loopScript(startsTask("hello", { agent: "worker" }));
     await chatWith(id, "hello", 1);
-
-    const launch = defined(host.launches()[0], "launch");
-    expect(launch.appendSystemPrompt).toContain("Always answer in Polish.");
-    expect(defined(launch.agents?.worker, "worker agent").prompt).toContain(
-      "# The user's instructions for every bot\nAlways answer in Polish.",
-    );
+    await host.until(() => host.launches().length === 2);
+    for (const launch of host.launches())
+      expect(launch.appendSystemPrompt).toContain(
+        "# The user's instructions for every bot\nAlways answer in Polish.",
+      );
   });
 });
 
 describe("providers", () => {
-  const providers = async () =>
-    ModelProviders.parse(await (await host.ui("/api/providers", {})).json()).providers;
+  const providers = async (body: object = {}) =>
+    ModelProviders.parse(await (await host.ui("/api/providers", body)).json()).providers;
+  /** Claude's card once the check the page starts has answered. */
+  const claudeCard = async () => claudeIn(await settledProviders(host));
+  /** Antigravity's card once its CLI has answered. */
+  const antigravityCard = async () => {
+    for (;;) {
+      const agy = defined(
+        (await providers({ check: "none" })).find((p) => p.id === "antigravity"),
+        "antigravity",
+      );
+      if (!agy.checking) return agy;
+      await Bun.sleep(20);
+    }
+  };
 
   test("Claude is connected while the CLI is signed in, with the account, the CLI version, where it runs and the models a bot may pick", async () => {
-    const [claude] = await providers();
+    const claude = await claudeCard();
     expect(claude).toEqual({
       id: "claude",
       name: "Claude",
@@ -245,6 +259,10 @@ describe("providers", () => {
       status: "connected",
       detail: `${host.cliPath} (CLAUDE_PATH)`,
       connect: expect.stringContaining("/login"),
+      notes: {
+        billing: expect.stringContaining("Claude plan"),
+        terms: expect.stringContaining("Terms risk"),
+      },
       models: ["opus", "sonnet", "haiku"].map((id) =>
         expect.objectContaining({ id, defaultEffort: "medium" }),
       ),
@@ -257,32 +275,55 @@ describe("providers", () => {
       cliVersion: "2.1.0",
       gateway: null,
       longLivedToken: false,
-      sshCommand: null,
       login: null,
+      install: { state: "installed", canInstall: false, version: null, error: null },
+      untested: false,
+      loginCommand: null,
+      loginHint: null,
+      checking: false,
     });
   });
 
   test("the status follows the sign-in as it is now, without a restart, and the account only while signed in", async () => {
     // A request joins a check already running, so the host's own start-up check must be answered before the change.
-    await providers();
+    await claudeCard();
     host.setSignedIn(false);
-    const [signedOut] = await providers();
+    const signedOut = await claudeCard();
     expect(signedOut?.status).toBe("disconnected");
     expect(signedOut?.account).toBeNull();
     host.setSignedIn(true);
-    expect((await providers())[0]?.status).toBe("connected");
+    expect((await claudeCard())?.status).toBe("connected");
+  });
+
+  test("the answer does not wait for a CLI: its card is checking until the probe answers", async () => {
+    const card = async (options?: Parameters<typeof providers>[0]) =>
+      (await providers(options)).find((p) => p.id === "antigravity");
+    expect(await card()).toMatchObject({ checking: true, status: "unknown", models: [] });
+    expect(await antigravityCard()).toMatchObject({ checking: false, status: "connected" });
+    // Ready is kept; Refresh forgets it.
+    expect((await card())?.checking).toBe(false);
+    expect((await card({ check: "all" }))?.checking).toBe(true);
+    await antigravityCard();
+  });
+
+  test("a harness that cannot be installed refuses the install", async () => {
+    for (const id of ["claude", "antigravity"])
+      expect((await host.ui("/api/providers/install", { id })).status).toBe(400);
   });
 
   test("Antigravity is listed with the models its CLI offers, each with its own efforts", async () => {
-    const agy = (await providers()).find((p) => p.id === "antigravity");
+    const agy = await antigravityCard();
     expect(agy).toMatchObject({
       name: "Antigravity",
       vendor: "Google",
       status: "connected",
-      cliVersion: "1.5.32",
+      cliVersion: "1.6.5",
       account: null,
+      install: { state: "installed", canInstall: false, version: "1.6.5", error: null },
+      untested: false,
+      loginCommand: `bun run host login antigravity --data-root ${host.dataRoot}`,
     });
-    expect(agy?.models).toEqual([
+    expect(agy.models).toEqual([
       {
         id: "fake-flash",
         name: "Fake Flash",

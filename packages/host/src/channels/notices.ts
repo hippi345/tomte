@@ -70,10 +70,14 @@ export function noticeMessage(notice: Notice, publicUrl: string): ChannelMessage
 
 function hostProblemText({ hostName, problem }: Extract<Notice, { kind: "host_problem" }>): string {
   switch (problem.kind) {
-    case "claude-signed-out":
+    case "harness-signed-out":
       return problem.reason === "token-rejected"
-        ? `${hostName}: Claude rejected the long-lived token, so no bot there can run. Replace it in Settings, Models.`
-        : `${hostName}: Claude is signed out, so no bot there can run. Sign in from Settings, Models.`;
+        ? `${hostName}: ${problem.name} rejected the long-lived token, so its bots there cannot run. Replace it in Settings, Models.`
+        : `${hostName}: ${problem.name} is signed out, so its bots there cannot run. Sign in from Settings, Models.`;
+    case "harness-unavailable":
+      return problem.state === "missing"
+        ? `${hostName}: ${problem.name} is not installed, so its bots there cannot run. Install it in Settings, Models.`
+        : `${hostName}: ${problem.name} cannot be used, so its bots there cannot run. Details are in Settings, Models.`;
     case "update-failed":
       return `${hostName}: ${updateFailedText(problem)}. Details are in Settings, About.`;
   }

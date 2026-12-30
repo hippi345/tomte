@@ -1,5 +1,13 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdtempSync, realpathSync, rmSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  realpathSync,
+  rmSync,
+  statSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
@@ -56,6 +64,23 @@ const ConfigParams = z.object({ configId: z.string(), value: z.string() });
 const PromptParams = z.object({ prompt: z.array(z.object({ text: z.string() })) });
 const promptedSessions = (h: HandoffHost) =>
   requests(h, "session/prompt").map((r) => SessionParams.parse(r.params).sessionId);
+/** Posts a question event to a bot, as an outside program does, and returns the host's id for it. */
+const eventPoster = (h: HandoffHost, botId: string) => async (title: string) => {
+  const access = z
+    .object({ url: z.string(), token: z.string() })
+    .parse(await (await h.ui("/api/bots/events-token", { botId })).json());
+  const res = await fetch(access.url, {
+    method: "POST",
+    headers: { "content-type": "application/json", authorization: `Bearer ${access.token}` },
+    body: JSON.stringify({
+      kind: "question",
+      key: "q1",
+      source: { id: "auth", label: "auth" },
+      title,
+    }),
+  });
+  return z.object({ id: z.string() }).parse(await res.json()).id;
+};
 const of = (type: string) => page!.events().filter((e) => e.type === type);
 const echoed = (text: string) =>
   of("delta")
@@ -121,12 +146,17 @@ describe("an Antigravity bot", () => {
     expect(getBot(h.dataRoot, id)).toMatchObject({ model: "fake-orchestrator", effort: "high" });
   });
 
-  test("a background-tasks bot cannot move to Antigravity, and an Antigravity bot cannot become one", async () => {
+  test("becomes a background-tasks bot, whose front has a session without the file and shell instructions", async () => {
     const h = await start();
     const id = await antigravityBot(h);
     const res = await h.ui("/api/bots/chat-mode", { botId: id, chatMode: "background_tasks" });
-    expect(res.status).toBe(409);
-    expect(getBot(h.dataRoot, id)?.chatMode).toBe("standard");
+    expect(res.status).toBe(200);
+    expect(getBot(h.dataRoot, id)?.chatMode).toBe("background_tasks");
+    expect((await h.ui("/api/send", { text: "hello there" })).status).toBe(200);
+    await h.until(() => echoed("hello there"), 8000);
+    const opened = JSON.stringify(requests(h, "session/new").at(-1)?.params);
+    expect(opened).toContain("Every action takes two beats");
+    expect(opened).not.toContain("## Your files");
   });
 
   test("the owner's approval decides whether the agent runs a command", async () => {
@@ -155,7 +185,261 @@ describe("an Antigravity bot", () => {
     expect(h.acpCalls().filter((c) => c.type === "ran")).toHaveLength(1);
   });
 
-  test("ask_user reaches the owner through the host's MCP bridge, and the answer reaches the agent", async () => {
+  test("asks before a write into any folder agy runs things from, and starts no turn while one names something to run", async () => {
+    const h = await start([], { TOMTE_ASK_APPROVAL: "1" });
+    await antigravityBot(h);
+    const folders = [".agents", ".agent", "_agents", "_agent"];
+
+    for (const folder of folders) {
+      h.acpScript({ write: { path: `${folder}/notes.md`, content: "x" }, once: true });
+      const cards = of("approve").length;
+      const ended = of("done").length + of("error").length;
+      expect((await h.ui("/api/send", { text: "take a note" })).status).toBe(200);
+      await h.until(
+        () => of("approve").length > cards || of("done").length + of("error").length > ended,
+        8000,
+      );
+      expect([folder, of("approve").length]).toEqual([folder, cards + 1]);
+      const card = of("approve").at(-1)!;
+      expect(JSON.stringify(card)).toContain("files the agent CLI runs");
+      await h.ui("/api/answer", { id: card.id, value: "deny" });
+      await h.until(() => of("done").length + of("error").length > ended, 8000);
+    }
+
+    const cwd = z.object({ cwd: z.string() }).parse(requests(h, "session/new").at(-1)?.params).cwd;
+    const prompted = requests(h, "session/prompt").length;
+    for (const folder of folders)
+      for (const name of ["hooks.json", "mcp_config.json", "plugins", "plugins.json"]) {
+        const file = join(cwd, folder, name);
+        mkdirSync(join(cwd, folder), { recursive: true });
+        writeFileSync(file, "{}");
+        const errors = of("error").length;
+        await send(h, "go on");
+        expect([file, of("error").length]).toEqual([file, errors + 1]);
+        expect(JSON.stringify(of("error").at(-1))).toContain(`${folder}/${name}`);
+        rmSync(file);
+      }
+    expect(requests(h, "session/prompt")).toHaveLength(prompted);
+  });
+
+  test("a write's card shows what would be written, and other content is asked about on its own", async () => {
+    const h = await start([], { TOMTE_ASK_APPROVAL: "1" });
+    await antigravityBot(h);
+    const path = join(temp, "outside.txt");
+    for (const content of ["ship it", "rm -rf ~"]) {
+      h.acpScript({ write: { path, content }, once: true });
+      const cards = of("approve").length;
+      const ended = of("done").length;
+      expect((await h.ui("/api/send", { text: "write it" })).status).toBe(200);
+      await h.until(() => of("approve").length > cards, 8000);
+      const card = of("approve").at(-1)!;
+      expect(JSON.parse(String(card.input))).toMatchObject({
+        file_path: path,
+        CodeContent: content,
+      });
+      await h.ui("/api/answer", { id: card.id, value: "deny" });
+      await h.until(() => of("done").length > ended, 8000);
+    }
+  });
+
+  test("a command's card names the folder it runs in when that is not the session's", async () => {
+    const h = await start([], { TOMTE_ASK_APPROVAL: "1" });
+    await antigravityBot(h);
+    const shown: string[] = [];
+    for (const cwd of [undefined, temp]) {
+      h.acpScript({ execute: "rm -rf build", cwd, once: true });
+      const cards = of("approve").length;
+      const ended = of("done").length;
+      expect((await h.ui("/api/send", { text: "clean up" })).status).toBe(200);
+      await h.until(() => of("approve").length > cards, 8000);
+      const card = of("approve").at(-1)!;
+      shown.push(z.object({ command: z.string() }).parse(JSON.parse(String(card.input))).command);
+      await h.ui("/api/answer", { id: card.id, value: "deny" });
+      await h.until(() => of("done").length > ended, 8000);
+    }
+    expect(shown).toEqual(["rm -rf build", `cd ${JSON.stringify(temp)} || exit\nrm -rf build`]);
+  });
+
+  test("a denied command gets a reply that knows the owner's note, in the same turn", async () => {
+    const h = await start([], { TOMTE_ASK_APPROVAL: "1" });
+    await antigravityBot(h);
+    h.acpScript({ execute: "rm -rf build", once: true });
+    expect((await h.ui("/api/send", { text: "clean up" })).status).toBe(200);
+    await h.until(() => of("approve").length === 1, 8000);
+    const card = of("approve")[0]!;
+    await h.ui("/api/answer", { id: card.id, value: "deny", note: "keep the build folder" });
+    await h.until(() => of("done").length === 1, 8000);
+
+    expect(h.acpCalls().some((c) => c.type === "ran")).toBe(false);
+    expect(requests(h, "session/prompt")).toHaveLength(2);
+    expect(echoed("clean up")).toBe(false);
+    const reply = of("delta")
+      .map((e) => e.text)
+      .join("");
+    expect(reply).toContain("Bash");
+    expect(reply).toContain("keep the build folder");
+    // What the host wrote to the agent is not something the owner said.
+    expect(of("user").map((e) => e.text)).toEqual(["clean up"]);
+  });
+
+  test.each([
+    ["in the open chat", true],
+    ["headless", false],
+  ])(
+    "a scheduled run %s parks on a denied command instead of prompting again, and its cost is unknown",
+    async (_label, open) => {
+      const h = await start([], { TOMTE_ASK_APPROVAL: "1" });
+      const id = await antigravityBot(h);
+      if (!open)
+        expect((await h.ui("/api/open", { botId: h.createBot("Other") })).status).toBe(200);
+      const created = await h.ui("/api/routines/create", {
+        botId: id,
+        name: "nightly",
+        instruction: "clean up",
+        schedule: { kind: "cron", expr: "0 3 * * *", tz: "UTC" },
+      });
+      const routine = z.object({ id: z.string() }).parse(await created.json()).id;
+      const lastRun = async () =>
+        z
+          .array(z.object({ status: z.string(), costUsd: z.number().nullable() }))
+          .parse(await (await h.ui("/api/routines/runs", { id: routine })).json())[0];
+      const reaches = async (status: string) => {
+        for (let i = 0; i < 200 && (await lastRun())?.status !== status; i++) await Bun.sleep(25);
+        expect((await lastRun())?.status).toBe(status);
+      };
+      h.acpScript({ execute: "rm -rf build", once: true });
+      expect((await h.ui("/api/routines/run", { id: routine })).status).toBe(200);
+      await reaches("waiting");
+      expect(requests(h, "session/prompt")).toHaveLength(1);
+
+      if (!open) {
+        page!.stop();
+        expect((await h.ui("/api/open", { botId: id })).status).toBe(200);
+        page = await watchEvents(h, { chatOf: id });
+      }
+      await h.until(() => of("approve").length === 1);
+      const card = of("approve")[0]!;
+      expect((await h.ui("/api/answer", { id: card.id, value: "deny" })).status).toBe(200);
+      await reaches("succeeded");
+      expect(requests(h, "session/prompt")).toHaveLength(2);
+      expect((await lastRun())?.costUsd).toBeNull();
+    },
+  );
+
+  test("a question answered after the limit reaches the agent as a message", async () => {
+    const h = await start([], {}, { parkAfterMs: 50 });
+    await antigravityBot(h);
+    h.acpScript({
+      mcp: { server: "host", tool: "ask_user", args: { question: "Which branch?" } },
+      once: true,
+    });
+    await send(h, "ship it");
+    expect(h.acpCalls().find((c) => c.type === "mcp")?.result).toEqual({
+      isError: false,
+      text: expect.stringContaining("will arrive later as a message"),
+    });
+    const ask = of("ask")[0]!;
+    expect(of("answered")).toEqual([]);
+
+    expect((await h.ui("/api/answer", { id: ask.id, value: "main" })).status).toBe(200);
+    await h.until(() => requests(h, "session/prompt").length === 2, 8000);
+    const later = PromptParams.parse(requests(h, "session/prompt").at(-1)?.params).prompt[0]?.text;
+    expect(later).toContain("<human-wait-result");
+    expect(later).toContain('"Which branch?": main');
+  });
+
+  test("a question about an event answered after the limit reaches the agent and closes the event", async () => {
+    const h = await start([], {}, { parkAfterMs: 50 });
+    const id = await antigravityBot(h);
+    h.acpScript({
+      mcp: {
+        server: "host",
+        tool: "ask_user",
+        args: { question: "Which db?", event_id: "{event}" },
+      },
+      once: true,
+    });
+    const post = eventPoster(h, id);
+    const event = await post("Which database?");
+    await h.until(() => of("ask").length === 1 && !h.server.isWorking(id), 8000);
+    const ask = of("ask")[0]!;
+    expect(ask.eventId).toBe(event);
+    expect(of("ask_expired")).toEqual([]);
+
+    expect((await h.ui("/api/answer", { id: ask.id, value: "postgres" })).status).toBe(200);
+    await h.until(() => requests(h, "session/prompt").length === 2, 8000);
+    expect(JSON.stringify(requests(h, "session/prompt").at(-1)?.params)).toContain("postgres");
+    // The page hears of it on its own stream, which may be behind the agent.
+    await h.until(() => page!.stateOf(event) === "acted");
+  });
+
+  /** A bot whose question about an event was parked, with the event's id and the question's card. */
+  async function parkedAboutEvent() {
+    const h = await start([], {}, { parkAfterMs: 50 });
+    const id = await antigravityBot(h);
+    h.acpScript({
+      mcp: {
+        server: "host",
+        tool: "ask_user",
+        args: { question: "Which db?", event_id: "{event}" },
+      },
+      once: true,
+    });
+    const event = await eventPoster(h, id)("Which database?");
+    await h.until(() => of("done").length === 1, 8000);
+    return { h, id, event, ask: defined(of("ask")[0]) };
+  }
+  const lastPrompt = (h: HandoffHost) =>
+    JSON.stringify(requests(h, "session/prompt").at(-1)?.params);
+
+  test("a parked question about an event outlives a restart, and its answer still reaches the agent", async () => {
+    const { h, id, event, ask } = await parkedAboutEvent();
+    page!.stop();
+    await h.restart();
+    expect((await h.ui("/api/open", { botId: id })).status).toBe(200);
+    page = await watchEvents(h, { chatOf: id });
+    await h.until(() => of("ask").length === 1);
+    expect((await h.ui("/api/answer", { id: ask.id, value: "postgres" })).status).toBe(200);
+    await h.until(() => requests(h, "session/prompt").length === 2, 8000);
+    expect(lastPrompt(h)).toContain("postgres");
+    await h.until(() => page!.stateOf(event) === "acted");
+  });
+
+  test("dismissing the event closes the parked question and tells the agent", async () => {
+    const { h, id, event, ask } = await parkedAboutEvent();
+    expect((await h.ui("/api/bots/events/dismiss", { botId: id, id: event })).status).toBe(200);
+    await h.until(() => requests(h, "session/prompt").length === 2, 8000);
+    expect(lastPrompt(h)).toContain("the event it was about was closed");
+    await h.until(() => of("ask_expired").length === 1);
+    expect((await h.ui("/api/answer", { id: ask.id, value: "postgres" })).status).toBe(404);
+  });
+
+  test("the agent starts in a private folder, without the owner's customizations, and always asks", async () => {
+    const h = await start();
+    const id = await antigravityBot(h);
+    await send(h, "hello");
+    const home = join(h.dataRoot, "harness", "antigravity", "home");
+    const args = ["acp", "--gemini-dir", home, "--include-default-customizations=false"];
+    // Discovery runs under the same arguments as a session.
+    for (const c of h.acpCalls().filter((c) => c.type === "launch")) expect(c.argv).toEqual(args);
+    expect(statSync(home).mode & 0o777).toBe(0o700);
+    const modeSets = () =>
+      requests(h, "session/set_config_option").filter(
+        (r) =>
+          ConfigParams.parse(r.params).configId === "mode" &&
+          ConfigParams.parse(r.params).value === "default",
+      ).length;
+    expect(modeSets()).toBe(1);
+
+    page!.stop();
+    await h.restart();
+    expect((await h.ui("/api/open", { botId: id })).status).toBe(200);
+    page = await watchEvents(h, { chatOf: id });
+    await send(h, "again");
+    expect(modeSets()).toBe(2);
+  });
+
+  test("ask_user reaches the owner through the MCP gateway, and the answer reaches the agent", async () => {
     const h = await start();
     await antigravityBot(h);
     h.acpScript({ mcp: { server: "host", tool: "ask_user", args: { question: "Which branch?" } } });
@@ -261,6 +545,11 @@ describe("an Antigravity bot", () => {
     ).toContain(lost);
     const replacement = defined(promptedSessions(h).at(-1), "replacement session");
     expect(replacement).not.toBe(lost);
+    const forgot = () =>
+      of("info").filter((e) => String(e.text).includes("could not resume its earlier session"));
+    expect(forgot()).toHaveLength(1);
+    await send(h, "once more");
+    expect(forgot()).toHaveLength(1);
     page!.stop();
 
     await h.restart();
@@ -275,11 +564,35 @@ describe("an Antigravity bot", () => {
 
   test("a bot that needs shell isolation fails its turn without launching the agent", async () => {
     const h = await start(REMOTE);
-    await antigravityBot(h);
+    // Remote mode offers no switch to it, so the bot is one a local host left in this data root.
+    const id = h.createBot("Ada");
+    const file = join(h.dataRoot, "bots", id, "bot.json");
+    writeFileSync(
+      file,
+      JSON.stringify({ ...JSON.parse(readFileSync(file, "utf8")), harness: "antigravity" }),
+    );
+    expect((await h.ui("/api/open", { botId: id })).status).toBe(200);
+    page = await watchEvents(h, { chatOf: id });
     const launches = () => h.acpCalls().filter((c) => c.type === "launch").length;
     const before = launches();
     await send(h, "hello");
     expect(String(of("error").at(-1)?.message)).toContain("shell isolation");
     expect(launches()).toBe(before);
+  });
+
+  test("a tool it calls once its turn has ended is refused, a host tool too", async () => {
+    const h = await start();
+    await antigravityBot(h);
+    h.acpScript({
+      reply: "done",
+      afterMcp: { server: "host", tool: "remember", args: { scope: "bot", line: "late" } },
+    });
+
+    expect((await h.ui("/api/send", { text: "go" })).status).toBe(200);
+
+    await h.until(() => h.acpCalls().some((c) => c.type === "mcp"));
+    expect(JSON.stringify(h.acpCalls().find((c) => c.type === "mcp"))).toContain(
+      "no turn is running",
+    );
   });
 });

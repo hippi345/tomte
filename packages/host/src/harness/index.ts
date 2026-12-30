@@ -6,7 +6,7 @@ import { join } from "node:path";
 import type { McpServerConfig, Options, SdkPluginConfig } from "@anthropic-ai/claude-agent-sdk";
 
 import { GATEWAY_TOKEN_ENV } from "./claude-access.ts";
-import type { HostMcpServer } from "./mcp-bridge.ts";
+import type { HostMcpServer } from "./mcp-gateway.ts";
 
 export {
   BILLING_ENV,
@@ -18,22 +18,37 @@ export {
   remoteLoginCommand,
   type ClaudeAccess,
 } from "./claude-access.ts";
-export { authCommand, installManagedCli, isMusl, resolveCli, type ResolvedCli } from "./cli.ts";
+export { authCommand, cliVersion, installManagedCli, resolveCli, type ResolvedCli } from "./cli.ts";
+export { cliRoot, installCli, isMusl } from "./install.ts";
 export { spawnOptions } from "./spawn.ts";
+export { harnessEnv } from "./adapter-env.ts";
+export { looksSignedOut, type HarnessAdapter } from "./adapter.ts";
+export { HARNESSES, type AdapterId } from "./registry.ts";
+export { harnessHome } from "./home.ts";
 export {
-  AcpClient,
-  AcpConfigResult,
-  AcpError,
-  AcpPromptResult,
-  AcpSession,
-  acpMcpServers,
-  optionOf,
-  type AcpConfigOption,
-  type AcpProfile,
-} from "./acp.ts";
-export { antigravityProfile, antigravityVersion, resolveAntigravity } from "./antigravity.ts";
-export { bridgeMcpServers, type McpBridge } from "./mcp-bridge.ts";
-export { createHarnessCatalogs, type HarnessCatalogSource } from "./catalogs.ts";
+  addUsage,
+  type CallDecision,
+  type HarnessSession,
+  type HarnessTraits,
+  type SessionEvent,
+  type SessionHost,
+  type ToolCall,
+  type TurnEnd,
+  type TurnEvent,
+  type TurnUsage,
+} from "./session.ts";
+export {
+  hostEndpoint,
+  inProcess,
+  openMcpGateway,
+  servedCall,
+  type McpGateway,
+  type McpGatewayOptions,
+  type UpstreamStatus,
+} from "./mcp-gateway.ts";
+export { CLAUDE_MODELS, createHarnessDirectory, type HarnessDirectory } from "./directory.ts";
+export { fixStep, noBrowser } from "./fix-step.ts";
+export { closeChildren } from "./json-rpc-child.ts";
 
 /** The host servers one live harness session may use; `release` revokes their tokens when the session closes. */
 export interface HostServerLease {
@@ -83,9 +98,6 @@ export interface IsolationProfile {
 /** The Claude Code tools that run a shell command, or start or stop one in the background. */
 const SHELL_TOOLS = ["Bash", "PowerShell", "Monitor", "TaskStop"];
 
-/** What `TaskStop` stops: a background shell, or a background agent, which a background-tasks session needs even with no shell. */
-const TASK_STOP = "TaskStop";
-
 /** The deny rules that keep the Read tool out of `path`, whether it is a file or a directory. */
 const readDenies = (path: string) => [`Read(/${path})`, `Read(/${path}/**)`];
 
@@ -103,11 +115,6 @@ interface HarnessLaunchInput {
   systemPromptAppend: string;
   /** How the bot's shell is confined; absent for an unconfined bot. */
   isolation?: IsolationProfile | undefined;
-  /**
-   * True for a session whose agents run in the background (the background-tasks front): `TaskStop` stops those, so it stays
-   * available when the shell is disabled.
-   */
-  stopsAgents?: boolean;
 }
 
 interface HarnessLaunch {
@@ -123,7 +130,7 @@ export interface Harness {
 const APP_PREFIX = "tomte";
 
 export const claudeHarness: Harness = {
-  launch({ hostServers, integrations, systemPromptAppend, isolation, stopsAgents }) {
+  launch({ hostServers, integrations, systemPromptAppend, isolation }) {
     const mcpServers: Record<string, McpServerConfig> = { ...integrations?.mcpServers };
     for (const s of hostServers) {
       mcpServers[s.name] = {
@@ -150,9 +157,7 @@ export const claudeHarness: Harness = {
         disallowedTools: [
           ...(integrations?.disallowedTools ?? []),
           ...(isolation?.denyRead.flatMap(readDenies) ?? []),
-          ...(isolation?.shell === "disabled"
-            ? SHELL_TOOLS.filter((t) => !(stopsAgents && t === TASK_STOP))
-            : []),
+          ...(isolation?.shell === "disabled" ? SHELL_TOOLS : []),
         ],
         ...(isolation?.shell === "sandboxed"
           ? {
@@ -177,3 +182,5 @@ export const claudeHarness: Harness = {
     };
   },
 };
+
+export { projectFile } from "./project-files.ts";

@@ -3,7 +3,8 @@ import { randomUUID } from "node:crypto";
 
 import type { ServerEvent, WaitAction } from "@tomte/contract/events";
 
-import { stripInvisible } from "../platform/untrusted-text.ts";
+import { canonicalInput } from "../platform/canonical.ts";
+import { showInvisible, stripInvisible } from "../platform/untrusted-text.ts";
 import {
   createWaitStore,
   type GoogleConfirmation,
@@ -68,8 +69,12 @@ export interface WaitsOptions {
   db: Database;
   /** Shows or updates a card in the bot's chat. */
   emit(botId: string, e: ServerEvent): void;
-  /** Sends a host message into the bot's session through the normal send path: queued while the bot is busy, reopening a closed session. */
-  deliver(botId: string, text: string): void;
+  /**
+   * Sends a host message into the bot's session through the normal send path: queued while the bot is busy, reopening a closed session.
+   * `taskId` is the background task whose card it answers, which is told instead. The receiver calls `taken` once a turn starts with the
+   * message, or nothing will ever take it; until then the message is sent again at the next host start.
+   */
+  deliver(botId: string, text: string, taskId: string | undefined, taken: () => void): void;
   /**
    * Hands a closed wait to the tool call still waiting for it in this process, with the text the bot would have been sent.
    * True when one took it, so the bot gets no message. Without it every closed wait is delivered as a message.
@@ -100,6 +105,8 @@ export interface Waits {
   open<K extends WaitKind>(botId: string, spec: WaitSpec<K>): WaitingForUser;
   /** The user's answer: a button's id, or any text for a question, with an optional note for the bot. False when the wait is gone, overdue, or `value` is not one of its buttons. */
   answer(id: string, value: string, note?: string): boolean;
+  /** Marks an open question as one the bot was told will be answered later by a message, so from now on it hears however the question ends. */
+  park(id: string): void;
   /** Ends an open wait for a reason that is not an answer; `reason` tells the bot why. False when the wait is gone. */
   resolve(id: string, outcome: WaitOutcome, reason?: string): boolean;
   /** Cancels every open wait of a bot and tells it why. Returns how many were open. */
@@ -116,6 +123,8 @@ export interface Waits {
   cards(botId: string): ServerEvent[];
   /** Allows a tool call once when the user approved exactly this input and no call has used that approval yet. */
   consumeApproval(botId: string, tool: string, input: Record<string, unknown>): boolean;
+  /** A background task ended: what it was allowed and has not used allows no later call. */
+  dropAllowances(botId: string, taskId: string): void;
   /**
    * A Google confirmation the owner allowed for exactly this bot, tool and input, in the last 24 hours, that no call has used; one of a
    * routine run counts only until the run ends. Reading it uses it up, so of two calls made at once one gets it. `restore` undoes that.
@@ -141,16 +150,18 @@ export interface Waits {
   resultText(waits: Wait[]): string;
   /** Records that the run has given the bot the outcome of these waits. */
   delivered(waits: Wait[]): void;
+  /** The bot's closed waits of no run whose outcome nothing has taken yet, oldest answer first. */
+  unsent(botId: string): Wait[];
   /** Deletes a bot's waits, open or closed. */
   removeBot(botId: string): void;
-  /** Cancels what a restart left unanswerable, expires what is overdue and keeps sweeping. Call once every kind has its handler. */
+  /** Sends the outcomes an earlier host never got taken, cancels what a restart left unanswerable, expires what is overdue and keeps sweeping. Call once every kind has its handler. */
   start(): void;
   close(): void;
 }
 
 /**
  * Tools whose every call needs the owner's approval: no "always allow" is offered for them, an answer that names one is refused
- * like any action the card does not carry, and a rule stored for one would never be read (`createCanUseTool` asks first).
+ * like any action the card does not carry, and a rule stored for one would never be read (`createToolRules` asks first).
  */
 export const ALWAYS_ASK_TOOLS: ReadonlySet<string> = new Set(["mcp__bots__create_bot"]);
 
@@ -180,6 +191,8 @@ export const googleConfirmation = (c: {
   tool: string;
   input: Record<string, unknown>;
   prompt: Pick<GoogleConfirmation, "message" | "question" | "requestState">;
+  task?: string | undefined;
+  taskId?: string | undefined;
 }): WaitSpec<"google_confirmation"> => ({
   kind: "google_confirmation",
   payload: {
@@ -189,6 +202,8 @@ export const googleConfirmation = (c: {
     message: stripInvisible(c.prompt.message),
     question: stripInvisible(c.prompt.question),
     requestState: c.prompt.requestState,
+    task: c.task,
+    taskId: c.taskId,
   },
   actions: CONFIRMATION_ACTIONS,
 });
@@ -196,21 +211,6 @@ export const googleConfirmation = (c: {
 /** True for an approval's outcome that lets the call run: `allow`, and `allow_always`, which also stores the rule. */
 export const isApproved = (outcome: string | null): boolean =>
   outcome === "allow" || outcome === "allow_always";
-
-/** An input as JSON with the keys of every object in order, so two inputs compare equal exactly when they hold the same data. */
-export function canonicalInput(input: unknown): string {
-  const sort = (v: unknown): unknown =>
-    Array.isArray(v)
-      ? v.map(sort)
-      : v && typeof v === "object"
-        ? Object.fromEntries(
-            Object.entries(v)
-              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-              .map(([k, x]) => [k, sort(x)]),
-          )
-        : v;
-  return JSON.stringify(sort(input));
-}
 
 /** The event that closes a `wait` card. */
 export function waitResolvedCard(w: Wait): ServerEvent {
@@ -242,7 +242,7 @@ const approval: WaitHandler<"tool_approval"> = {
     id: w.id,
     tool: w.payload.tool,
     reason: w.payload.reason,
-    input: JSON.stringify(w.payload.input, null, 2),
+    input: showInvisible(JSON.stringify(w.payload.input, null, 2)),
     actions: w.actions,
   }),
   closing: (w) => ({
@@ -263,8 +263,9 @@ const confirmation: WaitHandler<"google_confirmation"> = {
     id: w.id,
     tool: w.payload.tool,
     question: w.payload.question,
+    ...(w.payload.task !== undefined && { task: w.payload.task }),
     message: w.payload.message,
-    input: JSON.stringify(w.payload.input, null, 2),
+    input: showInvisible(JSON.stringify(w.payload.input, null, 2)),
     actions: w.actions,
   }),
   closing: (w) => ({ type: "answered", id: w.id, value: w.outcome ?? w.state }),
@@ -289,7 +290,7 @@ const question: WaitHandler<"question"> = {
       : { type: "ask_expired", id: w.id },
   subject: (w) => `question ${quote(w.payload.question)}`,
   answered: (w) => `The user answered your question ${quote(w.payload.question)}: ${w.outcome}`,
-  silent: (w) => w.state !== "answered" && w.payload.eventId !== undefined,
+  silent: (w) => w.state !== "answered" && w.payload.eventId !== undefined && !w.payload.parked,
 };
 
 export function createWaits(o: WaitsOptions): Waits {
@@ -328,9 +329,18 @@ export function createWaits(o: WaitsOptions): Waits {
     return w.note ? `${text}\nThe user's note: ${w.note}` : text;
   }
 
+  const taskOf = (w: Wait) => ("taskId" in w.payload ? w.payload.taskId : undefined);
+
   /** The `<human-wait-result>` block the bot is sent for a closed wait. */
   const block = (w: Wait) =>
     `<human-wait-result id="${w.id}">\n${textFor(w, handlerOf(w.kind))}\n</human-wait-result>`;
+
+  /** Gives a closed wait's outcome to its task or bot as a message; a silent one has none, so there is nothing to take. */
+  function send(w: Wait) {
+    const taken = () => store.markDelivered([w.id], now());
+    if (handlerOf(w.kind).silent?.(w)) taken();
+    else o.deliver(w.botId, block(w), taskOf(w), taken);
+  }
 
   function finish(
     id: string,
@@ -352,7 +362,8 @@ export function createWaits(o: WaitsOptions): Waits {
       if (claimed) {
         const once = w.kind === "tool_approval" || w.kind === "google_confirmation";
         if (once && isApproved(w.outcome)) store.markConsumed(w.id, now());
-      } else if (!h.silent?.(w)) o.deliver(w.botId, block(w));
+        store.markDelivered([w.id], now());
+      } else send(w);
     }
     tell({ type: "closed", wait: store.get(id)! });
     return true;
@@ -397,6 +408,7 @@ export function createWaits(o: WaitsOptions): Waits {
       if (w.kind !== "question" && !w.actions.some((a) => a.id === value)) return false;
       return finish(id, "answered", value, note);
     },
+    park: (id) => store.park(id),
     resolve(id, outcome, reason) {
       // A takeover's `timeout` counts as the user's Skip: the run goes on, so it is an answer, not the 24-hour expiry that fails a run.
       const state =
@@ -414,6 +426,7 @@ export function createWaits(o: WaitsOptions): Waits {
       return open.length;
     },
     ofRun: (runId) => store.ofRun(runId),
+    unsent: (botId) => store.unsent(botId),
     resultText: (waits) => waits.map(block).join("\n\n"),
     delivered: (waits) =>
       store.markDelivered(
@@ -435,6 +448,7 @@ export function createWaits(o: WaitsOptions): Waits {
         .open(botId)
         .filter((w) => handlers.has(w.kind))
         .map((w) => handlerOf(w.kind).card(w)),
+    dropAllowances: (botId, taskId) => store.dropAllowances(botId, taskId, now()),
     consumeApproval: (botId, tool, input) =>
       store.consumeAllowance(botId, tool, canonicalInput(input), now()),
     takeConfirmation(botId, tool, input) {
@@ -456,6 +470,8 @@ export function createWaits(o: WaitsOptions): Waits {
     restoreConfirmation: (id) => store.restoreConfirmation(id),
     removeBot: (botId) => store.removeBot(botId),
     start() {
+      // Before anything below closes a wait, which sends its own message.
+      for (const w of store.unsent()) send(w);
       for (const w of store.open()) {
         if (w.kind === "takeover")
           finish(
@@ -464,7 +480,7 @@ export function createWaits(o: WaitsOptions): Waits {
             "cancelled",
             "the host restarted and the browser session is gone; request the takeover again if you still need it",
           );
-        else if (w.kind === "question" && w.payload.eventId !== undefined)
+        else if (w.kind === "question" && w.payload.eventId !== undefined && !w.payload.parked)
           finish(w.id, "cancelled", "cancelled", "its turn ended when the host restarted");
       }
       sweep();

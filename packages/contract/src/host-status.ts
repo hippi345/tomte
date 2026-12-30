@@ -20,6 +20,33 @@ export const ClaudeStatus = z.object({
 });
 export type ClaudeStatus = z.infer<typeof ClaudeStatus>;
 
+/**
+ * Whether a harness can run a bot: `missing`, no CLI was found; `failed`, its CLI cannot be used; `unknown`, nothing has
+ * answered yet, or (Claude with a `checkedAt`) `auth status` could not say.
+ */
+export const HarnessState = z.enum(["ready", "signed-out", "missing", "failed", "unknown"]);
+export type HarnessState = z.infer<typeof HarnessState>;
+
+/** One harness as the host knows it now; what a `ClaudeStatus` adds is Claude's alone. */
+export const HarnessStatus = ClaudeStatus.partial().extend({
+  name: z.string(),
+  state: HarnessState,
+});
+export type HarnessStatus = z.infer<typeof HarnessStatus>;
+
+/** A harness an older host does not report. */
+const unreported = (name: string) => HarnessStatus.default({ name, state: "unknown" });
+
+/** Every `HarnessId`, spelled out because `events.ts` imports this module. */
+const HarnessStatuses = z.object({
+  claude: unreported("Claude"),
+  codex: unreported("Codex"),
+  antigravity: unreported("Antigravity"),
+  opencode: unreported("OpenCode"),
+  pi: unreported("Pi"),
+});
+type HarnessStatuses = z.infer<typeof HarnessStatuses>;
+
 const ReleaseOffer = z.object({
   version: z.string(),
   notesUrl: z.string(),
@@ -78,9 +105,19 @@ export type UpdateStatus = z.infer<typeof UpdateStatus>;
 
 /** What is wrong with the host itself, whichever bot is open. Derived from the facts, never stored, so it ends the moment its cause does. */
 export const HostProblem = z.discriminatedUnion("kind", [
+  /** A harness that at least one bot runs on is signed out. */
   z.object({
-    kind: z.literal("claude-signed-out"),
+    kind: z.literal("harness-signed-out"),
+    harness: z.string(),
+    name: z.string(),
     reason: z.literal("token-rejected").exactOptional(),
+  }),
+  /** A harness that at least one bot runs on has no CLI, or one that cannot be used. */
+  z.object({
+    kind: z.literal("harness-unavailable"),
+    harness: z.string(),
+    name: z.string(),
+    state: z.enum(["missing", "failed"]),
   }),
   z.object({
     kind: z.literal("update-failed"),
@@ -90,6 +127,17 @@ export const HostProblem = z.discriminatedUnion("kind", [
   }),
 ]);
 export type HostProblem = z.infer<typeof HostProblem>;
+
+const PROBLEM_KINDS = new Set<unknown>(HostProblem.options.map((o) => o.shape.kind.value));
+
+/** A host of another version may report a kind this one does not know, which is left out. */
+const HostProblems = z.preprocess(
+  (list) =>
+    Array.isArray(list)
+      ? list.filter((p) => PROBLEM_KINDS.has((p as { kind?: unknown } | null)?.kind))
+      : list,
+  z.array(HostProblem),
+);
 
 /** "Update to 0.4.2 failed, rolled back to 0.4.1": the one wording of a failed update, in the banner, the tray and the channel message. */
 export function updateFailedText(p: {
@@ -101,14 +149,25 @@ export function updateFailedText(p: {
   return `Update to ${p.version} failed${p.rolledBackTo === undefined ? "" : `, rolled back to ${p.rolledBackTo}`}`;
 }
 
-/** The host's problems, derived from the facts its owners keep. The one place that says what counts as a problem. */
-export function problemsOf(claude: ClaudeStatus, update: UpdateStatus): HostProblem[] {
+/** The host's problems, derived from the facts its owners keep. The one place that says what counts as a problem. `used` holds the harnesses bots run on. */
+export function problemsOf(
+  harnesses: HarnessStatuses,
+  used: ReadonlySet<string>,
+  update: UpdateStatus,
+): HostProblem[] {
   const problems: HostProblem[] = [];
-  if (claude.state === "signed-out")
-    problems.push({
-      kind: "claude-signed-out",
-      ...(claude.reason !== undefined && { reason: claude.reason }),
-    });
+  for (const [harness, { name, state, reason }] of Object.entries(harnesses)) {
+    if (!used.has(harness)) continue;
+    if (state === "signed-out")
+      problems.push({
+        kind: "harness-signed-out",
+        harness,
+        name,
+        ...(reason !== undefined && { reason }),
+      });
+    else if (state === "missing" || state === "failed")
+      problems.push({ kind: "harness-unavailable", harness, name, state });
+  }
   if (update.status === "failed")
     problems.push({
       kind: "update-failed",
@@ -119,15 +178,15 @@ export function problemsOf(claude: ClaudeStatus, update: UpdateStatus): HostProb
   return problems;
 }
 
-export const HostStatus = z.object({
+const HostStatusFacts = z.object({
   version: z.string(),
   mode: z.enum(["local", "remote"]),
-  claude: ClaudeStatus,
+  harnesses: HarnessStatuses.prefault({}),
   update: UpdateStatus,
   /** Whether the host applies an update by itself when one is available and it is idle; off unless the owner turned it on. */
   autoUpdate: z.boolean().default(false),
   /** `problemsOf` the facts above; empty when the host is well. */
-  problems: z.array(HostProblem),
+  problems: HostProblems,
   /** The one earlier version the helper still holds, offered only while going back to it is safe: it opens the current database (the same schema). */
   rollbackTo: z.string().exactOptional(),
   /**
@@ -137,7 +196,56 @@ export const HostStatus = z.object({
    */
   restoreTo: z.object({ version: z.string(), snapshotAt: z.number() }).exactOptional(),
 });
+/**
+ * A status as it is sent, for the release in which a desktop app may be older than its host: that app requires `claude` and
+ * rejects the whole status over a problem of a kind it does not know. So `problems` holds only the kinds it knows, with
+ * Claude's sign-out under its old name, and `harnessProblems` the rest. Remove with the release after.
+ */
+export type SentHostStatus = Omit<HostStatus, "problems"> & {
+  claude: ClaudeStatus;
+  problems: (
+    | { kind: "claude-signed-out"; reason?: "token-rejected" }
+    | Extract<HostProblem, { kind: "update-failed" }>
+  )[];
+  harnessProblems: HostProblem[];
+};
+
+export function sentHostStatus(status: HostStatus, claude: ClaudeStatus): SentHostStatus {
+  const sent: SentHostStatus = { ...status, claude, problems: [], harnessProblems: [] };
+  for (const p of status.problems)
+    if (p.kind === "update-failed") sent.problems.push(p);
+    else if (p.kind === "harness-signed-out" && p.harness === "claude")
+      sent.problems.push({
+        kind: "claude-signed-out",
+        ...(p.reason !== undefined && { reason: p.reason }),
+      });
+    else sent.harnessProblems.push(p);
+  return sent;
+}
+
+/** `sentHostStatus` read back, which an older host's `claude-signed-out` goes through too. Claude's problems come first. */
+function received(status: unknown): unknown {
+  const { problems, harnessProblems = [] } = (status ?? {}) as Record<string, unknown>;
+  if (!Array.isArray(problems) || !Array.isArray(harnessProblems)) return status;
+  const claude: unknown[] = [];
+  const rest: unknown[] = [];
+  for (const p of problems as ({ kind?: unknown } | null)[])
+    if (p?.kind === "claude-signed-out")
+      claude.push({ ...p, kind: "harness-signed-out", harness: "claude", name: "Claude" });
+    else rest.push(p);
+  return { ...(status as object), problems: [...claude, ...harnessProblems, ...rest] };
+}
+
+export const HostStatus = z.preprocess(received, HostStatusFacts);
 export type HostStatus = z.infer<typeof HostStatus>;
+
+/** Whether a new bot could run on some harness; undefined while a first answer that could make it so is still awaited. */
+export function harnessReady({ harnesses }: Pick<HostStatus, "harnesses">): boolean | undefined {
+  const all = Object.values(harnesses);
+  // Claude's `unknown` after a check is a sign-in nobody can tell, which the host treats as usable.
+  if (all.some((h) => h.state === "ready" || (h.state === "unknown" && !!h.checkedAt))) return true;
+  return all.some((h) => h.state === "unknown") ? undefined : false;
+}
 
 /** How many things wait for the user on one host: its bots' open items plus its problems. The one formula the tray, the banner and the web badge share. */
 export function needsYou(
