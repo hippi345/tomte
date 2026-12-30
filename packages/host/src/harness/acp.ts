@@ -1,21 +1,10 @@
-import { spawn, type ChildProcessWithoutNullStreams } from "node:child_process";
-import { createInterface } from "node:readline";
-
-import type { McpServerConfig } from "@anthropic-ai/claude-agent-sdk";
 import type { HarnessModel } from "@tomte/contract/api";
 import { z } from "zod";
 
-import type { HostMcpServer } from "./mcp-bridge.ts";
-
-export interface AcpLaunch {
-  /** The harness's name, for error messages. */
-  name: string;
-  path: string;
-  args: string[];
-  env: Record<string, string | undefined>;
-  cwd: string;
-  log: (line: string) => void;
-}
+import type { SessionSpec } from "./adapter.ts";
+import { INVALID_PARAMS, JsonRpcChild, RpcError, type ChildLaunch } from "./json-rpc-child.ts";
+import type { HostMcpServer } from "./mcp-gateway.ts";
+import type { ToolCall } from "./session.ts";
 
 /** A tool call as an ACP agent reports it, in a `tool_call` update or a permission request. */
 export const AcpToolCall = z.object({
@@ -32,8 +21,9 @@ export type AcpToolCall = z.infer<typeof AcpToolCall>;
 /** The `session/update` notifications the host acts on; an agent sends more kinds, which it ignores. */
 export type AcpUpdate =
   | { sessionUpdate: "agent_message_chunk"; text: string; messageId: string | undefined }
-  | { sessionUpdate: "tool_call"; call: AcpToolCall }
-  | { sessionUpdate: "usage_update"; used: number; size: number };
+  | { sessionUpdate: "tool_call" | "tool_call_update"; call: AcpToolCall }
+  /** `cost` is the whole session's so far, in US dollars. */
+  | { sessionUpdate: "usage_update"; used: number; size: number; cost: number | undefined };
 
 /** The host's answer to an agent's permission request: allow once or reject once; it never grants a tool for the rest of the session. */
 export type AcpPermission = "allow" | "deny";
@@ -42,15 +32,41 @@ export type AcpPermission = "allow" | "deny";
 export interface AcpProfile {
   /** The harness's name, as error messages and the log say it. */
   name: string;
-  args: string[];
+  /** The launch arguments, given the harness's private configuration folder. */
+  args(home: string): string[];
+  /** Puts the private folder in order: what someone but Tomte left there could change a session. Called before each prompt too. */
+  tidy?(home: string): void;
+  /** The only version whose way of asking the adapter was written for; any other is refused. */
+  onlyVersion?: string;
+  /** The id of the effort option, for an agent that may send no category with it. */
+  effortOption?: string;
   /** The environment the agent runs with, read whenever it starts. */
-  env(): Record<string, string | undefined>;
-  /** The `_meta` of `session/new` that appends the host's instructions to the agent's system prompt. */
-  sessionMeta(systemPromptAppend: string): Record<string, unknown>;
-  /** A tool call under the name and input `createCanUseTool` decides on: `Bash` with `command`, `Read` and `Write` with `file_path`, `mcp__<server>__<tool>`. */
-  canonicalTool(call: AcpToolCall): { name: string; input: Record<string, unknown> };
-  /** How the user signs the agent in, appended to an error that looks like a failed sign-in. */
-  connect: string;
+  env(home: string): Record<string, string | undefined>;
+  /** The mode in which the agent asks before every command and tool call. */
+  askMode: string;
+  /** Set when a `tool_call` comes before its input, which the first update of it then holds. */
+  lateInput?: true;
+  /** Set when two processes that start at once on the same private home can break each other. */
+  startsAlone?: true;
+  /** Set when closing must also end the processes the agent started. */
+  ownsGroup?: true;
+  /** What one session needs: the host's instructions and MCP servers, in the way the agent takes them. */
+  setup(spec: SessionSpec): AcpSetup;
+  /** A tool call under the name and input Tomte's rules decide on. */
+  canonicalTool(call: AcpToolCall, cwd: string): ToolCall;
+  /** The text as sent, for an agent that would take some messages for commands of its own. */
+  promptText?(text: string): string;
+}
+
+interface AcpSetup {
+  /** Added to the profile's environment. */
+  env?: Record<string, string>;
+  /** `session/new`'s `mcpServers`. */
+  mcpServers: unknown[];
+  /** `session/new`'s `_meta`. */
+  meta?: Record<string, unknown>;
+  /** Removes what the setup wrote, once the session is closed. */
+  dispose?: () => void;
 }
 
 const Choice = z.object({ value: z.string(), name: z.string() });
@@ -63,11 +79,15 @@ const ConfigOption = z.object({
     .array(z.union([Choice, z.object({ options: z.array(Choice) })]))
     .transform((list) => list.flatMap((o) => ("value" in o ? [o] : o.options))),
 });
-export type AcpConfigOption = z.infer<typeof ConfigOption>;
+type AcpConfigOption = z.infer<typeof ConfigOption>;
 
 /** The option of a category (`model`, `thought_level`), if the agent offers one. */
 export const optionOf = (options: AcpConfigOption[], category: string) =>
   options.find((o) => o.category === category);
+
+/** The effort option, by its category or, from an agent that gives it none, by the `effortOption` id of the profile. */
+export const effortOf = (options: AcpConfigOption[], id: string | undefined) =>
+  optionOf(options, "thought_level") ?? options.find((o) => o.category == null && o.id === id);
 
 const Capabilities = z.object({
   agentCapabilities: z
@@ -78,6 +98,7 @@ const Capabilities = z.object({
         .optional(),
     })
     .default({}),
+  agentInfo: z.object({ version: z.string() }).nullish().catch(undefined),
 });
 export type AcpCapabilities = z.infer<typeof Capabilities>["agentCapabilities"];
 
@@ -98,20 +119,13 @@ export const AcpPromptResult = z.object({
     .object({
       inputTokens: z.number(),
       outputTokens: z.number(),
+      totalTokens: z.number().nullish(),
       cachedReadTokens: z.number().nullish(),
       cachedWriteTokens: z.number().nullish(),
     })
     .nullish(),
 });
 
-const RpcError = z.object({ code: z.number(), message: z.string() });
-const Message = z.object({
-  id: z.union([z.number(), z.string()]).optional(),
-  method: z.string().optional(),
-  params: z.unknown().optional(),
-  result: z.unknown().optional(),
-  error: RpcError.optional(),
-});
 const Notification = z.object({
   sessionId: z.string(),
   update: z.object({ sessionUpdate: z.string() }).loose(),
@@ -120,80 +134,84 @@ const MessageChunk = z.object({
   content: z.object({ type: z.string(), text: z.string().optional() }),
   messageId: z.string().nullish(),
 });
-const UsageUpdate = z.object({ used: z.number(), size: z.number() });
+const UsageUpdate = z.object({
+  used: z.number(),
+  size: z.number(),
+  cost: z
+    .object({ amount: z.number(), currency: z.literal("USD") })
+    .optional()
+    .catch(undefined),
+});
 const PermissionRequest = z.object({
   sessionId: z.string(),
   toolCall: AcpToolCall,
   options: z.array(z.object({ optionId: z.string(), kind: z.string() })),
 });
 
-export class AcpError extends Error {
-  constructor(
-    readonly method: string,
-    readonly code: number,
-    message: string,
-  ) {
-    super(`${method}: ${message}`);
-  }
-}
-
 /** The `initialize` request every client sends first: protocol version 1, and no file system or terminal of the client's to offer. */
 const INITIALIZE = { protocolVersion: 1, clientCapabilities: {} };
 
-const STDERR_TAIL = 2000;
+const ANSWER_TIMEOUT_MS = 60_000;
+
+/** `onlyVersion` and `effortOption` as in the profile. */
+export type AcpLaunch = ChildLaunch & {
+  onlyVersion?: string | undefined;
+  effortOption?: string | undefined;
+};
 
 /**
- * One ACP agent CLI child, spoken to over its stdin and stdout: newline-delimited JSON-RPC 2.0. `request` sends a request and
- * resolves with its result; the agent's `session/update` notifications go to `onUpdate`, and its permission requests to
- * `onPermission`. Any other request of the agent's is refused as unknown. The child exiting rejects every pending request with
- * the end of its stderr.
+ * One ACP agent CLI. The agent's `session/update` notifications go to `onUpdate`, and its permission requests to `onPermission`. Any
+ * other request of the agent's is refused as unknown.
  */
 export class AcpClient {
-  private readonly child: ChildProcessWithoutNullStreams;
-  private nextId = 0;
-  private readonly pending = new Map<
-    number,
-    { method: string; resolve: (v: unknown) => void; reject: (e: Error) => void }
-  >();
-  private stderr = "";
-  private ended?: Error;
+  private readonly rpc: JsonRpcChild;
   private update: (sessionId: string, u: AcpUpdate) => void = () => {};
   private permission: (sessionId: string, call: AcpToolCall) => Promise<AcpPermission> = async () =>
     "deny";
 
   constructor(private readonly launch: AcpLaunch) {
-    this.child = spawn(launch.path, launch.args, { cwd: launch.cwd, env: launch.env });
-    createInterface({ input: this.child.stdout }).on("line", (l) => this.receive(l));
-    createInterface({ input: this.child.stderr }).on("line", (l) => {
-      launch.log(`[${launch.name} stderr] ${l}`);
-      this.stderr = (this.stderr + l + "\n").slice(-STDERR_TAIL);
-    });
-    // A write to an agent that already exited fails here; the exit itself is what rejects the requests.
-    this.child.stdin.on("error", () => {});
-    this.child.on("error", (e) =>
-      this.end(new Error(`${launch.name} could not start: ${e.message}`)),
-    );
-    this.child.on("exit", (code, signal) => {
-      const tail = this.stderr.trim();
-      this.end(
-        new Error(
-          `${launch.name} exited (${code ?? signal})${tail ? `: ${tail.split("\n").slice(-5).join(" | ")}` : ""}`,
-        ),
-      );
+    this.rpc = new JsonRpcChild(launch, {
+      notified: (method, params) => {
+        if (method === "session/update") this.notified(params);
+      },
+      asked: (method, params) =>
+        method === "session/request_permission" ? this.decide(params) : undefined,
     });
   }
 
   async initialize(): Promise<AcpCapabilities> {
-    return Capabilities.parse(await this.request("initialize", INITIALIZE)).agentCapabilities;
+    const { agentCapabilities, agentInfo } = Capabilities.parse(
+      await this.request("initialize", INITIALIZE),
+    );
+    const { name, path, onlyVersion } = this.launch;
+    if (onlyVersion !== undefined && agentInfo?.version !== onlyVersion)
+      throw new Error(
+        `${path} is ${name} ${agentInfo?.version ?? "of an unknown version"}, and Tomte only knows that ${onlyVersion} asks before every command. Install ${name} ${onlyVersion} from Settings.`,
+      );
+    return agentCapabilities;
   }
 
-  request(method: string, params: unknown): Promise<unknown> {
-    if (this.ended) return Promise.reject(this.ended);
-    const id = this.nextId++;
-    const { promise, resolve, reject } = Promise.withResolvers<unknown>();
-    this.pending.set(id, { method, resolve, reject });
-    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, method, params }) + "\n");
-    return promise;
+  /** Asks for what the agent answers at once; it is stopped when it does not. */
+  async request(method: string, params: unknown): Promise<unknown> {
+    const { promise: late, reject } = Promise.withResolvers<never>();
+    const timer = setTimeout(() => {
+      reject(
+        new Error(
+          `${this.launch.name} did not answer ${method} within ${ANSWER_TIMEOUT_MS / 1000} s`,
+        ),
+      );
+      void this.close();
+    }, ANSWER_TIMEOUT_MS);
+    try {
+      return await Promise.race([this.rpc.request(method, params), late]);
+    } finally {
+      clearTimeout(timer);
+    }
+  }
+
+  /** Runs a turn, which may take as long as it likes. */
+  prompt(params: { sessionId: string; prompt: { type: "text"; text: string }[] }) {
+    return this.rpc.request("session/prompt", params);
   }
 
   onUpdate(listener: (sessionId: string, u: AcpUpdate) => void) {
@@ -205,51 +223,13 @@ export class AcpClient {
     this.permission = decide;
   }
 
+  get ended() {
+    return this.rpc.ended;
+  }
+
   /** Stops the agent; pending requests reject. */
   close() {
-    this.end(new Error(`${this.launch.name} closed`));
-    this.child.kill();
-  }
-
-  private end(e: Error) {
-    if (this.ended) return;
-    this.ended = e;
-    for (const p of this.pending.values()) p.reject(e);
-    this.pending.clear();
-  }
-
-  private reply(id: number | string, outcome: { result: unknown } | { error: unknown }) {
-    if (this.ended) return;
-    this.child.stdin.write(JSON.stringify({ jsonrpc: "2.0", id, ...outcome }) + "\n");
-  }
-
-  private receive(line: string) {
-    if (!line.trim()) return;
-    let raw: unknown;
-    try {
-      raw = JSON.parse(line);
-    } catch {
-      this.launch.log(`[${this.launch.name}] not JSON on stdout: ${line.slice(0, 200)}`);
-      return;
-    }
-    const m = Message.safeParse(raw);
-    if (!m.success)
-      return this.launch.log(`[${this.launch.name}] unreadable message: ${line.slice(0, 200)}`);
-    const { id, method, params, result, error } = m.data;
-    if (method === undefined) {
-      if (typeof id !== "number") return;
-      const p = this.pending.get(id);
-      if (!p) return;
-      this.pending.delete(id);
-      if (error) p.reject(new AcpError(p.method, error.code, error.message));
-      else p.resolve(result);
-    } else if (id === undefined) {
-      if (method === "session/update") this.notified(params);
-    } else if (method === "session/request_permission") {
-      void this.decide(id, params);
-    } else {
-      this.reply(id, { error: { code: -32601, message: `method not found: ${method}` } });
-    }
+    return this.rpc.close();
   }
 
   private notified(params: unknown) {
@@ -267,25 +247,30 @@ export class AcpClient {
           });
         return;
       }
-      case "tool_call": {
+      case "tool_call":
+      case "tool_call_update": {
         const call = AcpToolCall.safeParse(update);
-        if (call.success) this.update(sessionId, { sessionUpdate: "tool_call", call: call.data });
+        if (call.success)
+          this.update(sessionId, { sessionUpdate: update.sessionUpdate, call: call.data });
         return;
       }
       case "usage_update": {
         const u = UsageUpdate.safeParse(update);
-        if (u.success) this.update(sessionId, { sessionUpdate: "usage_update", ...u.data });
+        if (u.success)
+          this.update(sessionId, {
+            sessionUpdate: "usage_update",
+            ...u.data,
+            cost: u.data.cost?.amount,
+          });
         return;
       }
     }
   }
 
-  private async decide(id: number | string, params: unknown) {
+  private async decide(params: unknown) {
     const req = PermissionRequest.safeParse(params);
-    if (!req.success) {
-      this.reply(id, { error: { code: -32602, message: "invalid permission request" } });
-      return;
-    }
+    if (!req.success)
+      throw new RpcError("session/request_permission", INVALID_PARAMS, "invalid parameters");
     const { sessionId, toolCall, options } = req.data;
     let decision: AcpPermission;
     try {
@@ -297,46 +282,22 @@ export class AcpClient {
     const option = options.find(
       (o) => o.kind === (decision === "allow" ? "allow_once" : "reject_once"),
     );
-    this.reply(id, {
-      result: {
-        outcome: option
-          ? { outcome: "selected", optionId: option.optionId }
-          : { outcome: "cancelled" },
-      },
-    });
+    return {
+      outcome: option
+        ? { outcome: "selected", optionId: option.optionId }
+        : { outcome: "cancelled" },
+    };
   }
 }
 
-/** An MCP server entry of `session/new`: a stdio command, or an HTTP endpoint with its headers. */
-export type AcpMcpServer =
-  | { name: string; command: string; args: string[]; env: { name: string; value: string }[] }
-  | { type: "http" | "sse"; name: string; url: string; headers: { name: string; value: string }[] };
-
-const pairs = (r: Record<string, string> | undefined) =>
-  Object.entries(r ?? {}).map(([name, value]) => ({ name, value }));
-
-/**
- * The MCP servers of a session in ACP's form: the host's own endpoints (`servers`), each with its bearer token as a header, and
- * the integrations' stdio and HTTP servers. An in-process server cannot be named by a config; it reaches the agent as one of `servers`.
- */
-export function acpMcpServers(
-  servers: HostMcpServer[],
-  integrations: Record<string, McpServerConfig> = {},
-): AcpMcpServer[] {
-  const out: AcpMcpServer[] = servers.map((s) => ({
+/** The session's MCP servers as `session/new` takes them, each with its bearer token as a header. */
+export const acpMcpServers = (servers: HostMcpServer[]) =>
+  servers.map((s) => ({
     type: "http",
     name: s.name,
     url: s.url,
     headers: [{ name: "Authorization", value: `Bearer ${s.token}` }],
   }));
-  for (const [name, c] of Object.entries(integrations)) {
-    if (c.type === "http" || c.type === "sse")
-      out.push({ type: c.type, name, url: c.url, headers: pairs(c.headers) });
-    else if (c.type === undefined || c.type === "stdio")
-      out.push({ name, command: c.command, args: c.args ?? [], env: pairs(c.env) });
-  }
-  return out;
-}
 
 /**
  * The models an ACP agent offers and the efforts of each: a throwaway session in `launch.cwd`, switched to every model in turn,
@@ -354,10 +315,10 @@ export async function discoverCatalog(
     new Error(`${launch.name} did not list its models within ${timeoutMs / 1000} s`),
   );
   try {
-    return await Promise.race([listModels(client, launch.cwd), timedOut]);
+    return await Promise.race([listModels(client, launch), timedOut]);
   } finally {
     clearTimeout(timer);
-    client.close();
+    void client.close();
   }
 }
 
@@ -366,7 +327,7 @@ const DISCOVERY_TIMEOUT_MS = 15_000;
 
 async function listModels(
   client: AcpClient,
-  cwd: string,
+  { cwd, effortOption }: AcpLaunch,
 ): Promise<{ models: HarnessModel[]; defaultModel: string | null }> {
   const can = await client.initialize();
   const session = AcpSession.parse(await client.request("session/new", { cwd, mcpServers: [] }));
@@ -382,7 +343,7 @@ async function listModels(
         value: choice.value,
       }),
     );
-    const effort = optionOf(configOptions, "thought_level");
+    const effort = effortOf(configOptions, effortOption);
     models.push({
       id: choice.value,
       name: choice.name,

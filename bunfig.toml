@@ -1,5 +1,5 @@
 [test]
-coverage = true
-coverageSkipTestFiles = true
-coverageReporter = ["text", "lcov"]
-coverageThreshold = { lines = 0.03, functions = 0 }
+# No test can start a process, open a connection or wait for time.
+preload = ["./packages/host/src/testing/hermetic.ts"]
+# Those that need real programs: `bun run test:release`.
+pathIgnorePatterns = ["scripts/release-checks/**"]

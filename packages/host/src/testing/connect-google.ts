@@ -7,7 +7,7 @@ import type { HandoffHost } from "./test-host.ts";
 
 /** Does what the web page does on Connect, then what Google's redirect does. Returns the integration's id. */
 export async function connectGoogle(
-  host: HandoffHost,
+  host: Pick<HandoffHost, "ui" | "clientUrl">,
   google: FakeGoogle,
   service: GoogleService,
 ): Promise<string> {
@@ -43,12 +43,10 @@ export const googleCall = (
   service: GoogleService,
   tool: string,
   args: Record<string, unknown>,
-  agent?: string,
 ) => ({
   canUseTool: {
     tool_name: `mcp__${service}__${tool}`,
     input: args,
-    ...(agent !== undefined && { agent_id: agent }),
     ifAllowed: [{ mcp: { server: service, tool, args } }],
   },
 });

@@ -1,5 +1,5 @@
 import type { Routine } from "@tomte/contract/events";
-import type { HostStatus } from "@tomte/contract/host-status";
+import { HostStatus } from "@tomte/contract/host-status";
 
 import type { HandoffHost } from "./test-host.ts";
 
@@ -94,29 +94,10 @@ export async function watchEvents(
         | undefined;
       return event?.routines;
     },
-    hostStatus: () =>
-      (seen.filter((e) => e.type === "host-status").at(-1) as { status: HostStatus } | undefined)
-        ?.status,
+    // Read as the page reads it.
+    hostStatus: () => {
+      const event = seen.filter((e) => e.type === "host-status").at(-1);
+      return event && HostStatus.parse(event.status);
+    },
   };
-}
-
-/**
- * What a page connecting now is sent, up to when `enough` holds: by default the open bot's chat, the last of what every page is sent
- * on connecting. With no bot open there is no chat, so pass what to wait for.
- */
-export async function pageEvents(
-  host: Pick<HandoffHost, "clientUrl" | "authHeaders">,
-  enough = (events: PageEvent[]) => events.some((e) => e.type === "chat"),
-): Promise<PageEvent[]> {
-  const page = await watchEvents(host);
-  try {
-    const deadline = Date.now() + 4000;
-    while (!enough(page.events())) {
-      if (Date.now() >= deadline) throw new Error("the page was not sent what the test waits for");
-      await Bun.sleep(5);
-    }
-    return page.events();
-  } finally {
-    page.stop();
-  }
 }

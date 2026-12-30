@@ -17,10 +17,16 @@ const GoogleConfirmation = z.object({
   message: z.string(),
   question: z.string(),
   requestState: z.string(),
+  /** The goal of the background task that calls. */
+  task: z.string().optional(),
+  taskId: z.string().optional(),
 });
 export type GoogleConfirmation = z.infer<typeof GoogleConfirmation>;
 
-/** What each kind stores about its request: enough to show the card, word the bot's message and carry out the effect after a restart. */
+/**
+ * What each kind stores about its request: enough to show the card, word the bot's message and carry out the effect after a restart.
+ * `taskId` is the background task that asked, which hears the answer when its call is gone.
+ */
 export interface WaitPayloads {
   /** `canonical` is `canonicalInput(input)`, which an `allow` is later matched against. */
   tool_approval: {
@@ -28,10 +34,17 @@ export interface WaitPayloads {
     input: Record<string, unknown>;
     canonical: string;
     reason: string;
+    taskId?: string | undefined;
   };
   google_confirmation: GoogleConfirmation;
-  /** `eventId` is the external event the question is about; a linked question ends with its turn. */
-  question: { question: string; options?: string[]; eventId?: string };
+  /** `eventId` is the external event the question is about; a linked question ends with its turn, unless `parked`: the bot was told that the answer comes later as a message. */
+  question: {
+    question: string;
+    options?: string[];
+    eventId?: string;
+    parked?: true;
+    taskId?: string | undefined;
+  };
   takeover: { reason: string };
 }
 
@@ -119,7 +132,9 @@ export interface WaitStore {
   overdue(at: number): Wait[];
   /** A run's waits that are open, or closed with their outcome not yet given to the bot, oldest first. */
   ofRun(runId: string): Wait[];
-  /** Records that the run has given the bot the outcome of these waits. */
+  /** Closed waits of no run whose outcome nothing has taken yet, oldest answer first; every bot's when `botId` is omitted. */
+  unsent(botId?: string): Wait[];
+  /** Records that the bot has taken the outcome of these waits: a run gave it, or a tool call or a turn of a bot or task got it. */
   markDelivered(ids: string[], at: number): void;
   /** Closes an open wait; false when it was not open. */
   close(
@@ -133,6 +148,8 @@ export interface WaitStore {
   markConsumed(id: string, at: number): boolean;
   /** Uses up the oldest unused `allow` of `botId` for `tool` with exactly the canonical input; false when there is none. */
   consumeAllowance(botId: string, tool: string, canonical: string, at: number): boolean;
+  /** Uses up every `allow` and Google confirmation a background task of `botId` was given and has not used. */
+  dropAllowances(botId: string, taskId: string, at: number): void;
   /**
    * The unused Google confirmations `botId` was allowed after `since` for `tool` with exactly the canonical input, newest first. One of a
    * routine run counts only while that run has not ended: a deleted run has no row.
@@ -146,6 +163,8 @@ export interface WaitStore {
   /** Makes a used Google confirmation unused again. */
   restoreConfirmation(id: string): void;
   removeBot(botId: string): void;
+  /** Marks an open question as one whose answer the bot was promised as a message. */
+  park(id: string): void;
 }
 
 export function createWaitStore(db: Database): WaitStore {
@@ -168,6 +187,12 @@ export function createWaitStore(db: Database): WaitStore {
           w.createdAt,
           w.expiresAt,
         ),
+    park: (id) =>
+      void db
+        .query(
+          `UPDATE human_waits SET payload = json_set(payload, '$.parked', json('true')) WHERE id = ? AND kind = 'question' AND state = 'open'`,
+        )
+        .run(id),
     get(id) {
       const row = db.query<Row, [string]>(`${select} WHERE id = ?`).get(id);
       return row ? toWait(row) : undefined;
@@ -196,6 +221,14 @@ export function createWaitStore(db: Database): WaitStore {
           `${select} WHERE run_id = ? AND (state = 'open' OR delivered_at IS NULL) ORDER BY created_at, rowid`,
         )
         .all(runId)
+        .map(toWait),
+    unsent: (botId) =>
+      db
+        .query<Row, [string | null]>(
+          `${select} WHERE run_id IS NULL AND state <> 'open' AND delivered_at IS NULL AND bot_id = COALESCE(?, bot_id)
+           ORDER BY resolved_at, rowid`,
+        )
+        .all(botId ?? null)
         .map(toWait),
     markDelivered(ids, at) {
       const mark = db.query(
@@ -226,6 +259,14 @@ export function createWaitStore(db: Database): WaitStore {
            )`,
         )
         .run(at, botId, tool, canonical).changes > 0,
+    dropAllowances: (botId, taskId, at) =>
+      void db
+        .query(
+          `UPDATE human_waits SET consumed_at = ?
+           WHERE bot_id = ? AND kind IN ('tool_approval', 'google_confirmation') AND state = 'answered'
+             AND outcome IN ('allow', 'allow_always') AND consumed_at IS NULL AND json_extract(payload, '$.taskId') = ?`,
+        )
+        .run(at, botId, taskId),
     usableConfirmations: (botId, tool, canonical, since) =>
       db
         .query<{ id: string; requestState: string }, [string, string, string, number]>(

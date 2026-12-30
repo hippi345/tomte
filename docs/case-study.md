@@ -1,6 +1,6 @@
 # About Tomte: the product and engineering decisions behind it
 
-Tomte is a self-hosted host for AI bots: each bot is a Claude Code session with its own folder, memory, schedule and tools, and it keeps working when nobody watches. This page explains why it exists, what it deliberately does and does not do, and how its quality is checked. Each section links to the decision record or spec behind it, so every claim here can be traced to code.
+Tomte is a self-hosted host for AI bots: each bot is an agent CLI session (Claude Code or another harness) with its own folder, memory, schedule and tools, and it keeps working when nobody watches. This page explains why it exists, what it deliberately does and does not do, and how its quality is checked. Each section links to the decision record or spec behind it, so every claim here can be traced to code.
 
 One person builds it, with AI coding agents doing much of the typing (see [How it is built](#how-it-is-built)).
 
@@ -22,7 +22,7 @@ One owner, on their own machine or server. That narrow scope removed whole class
 
 ### Use the sign-in the owner already has
 
-Bots run on the Claude CLI's own sign-in (Pro or Max), so there is no API key and no Tomte account. The cost of that choice is a dependency on the CLI's behaviour. Tomte answers it by pinning the managed CLI version (`harness/cli.ts`), and by owning every child process's environment: billing variables from the owner's shell are stripped so a bot never bills an API key by accident, and credentials reach the CLI over a pipe, never in an environment variable or a file a bot could read (`harness/claude-access.ts`).
+Bots run on the agent CLI's own sign-in, such as Claude Pro or Max or a ChatGPT plan, so there is no API key and no Tomte account. The cost of that choice is a dependency on the CLI's behaviour. Tomte answers it by installing a CLI of its own that it can check and update (`harness/install.ts`), and by owning every child process's environment: billing variables from the owner's shell are stripped so a bot never bills an API key by accident, and credentials reach the CLI over a pipe, never in an environment variable or a file a bot could read (`harness/claude-access.ts`).
 
 ### An unattended run that needs you waits for you
 
@@ -34,7 +34,7 @@ Gmail also shows a decision that was reversed. It first ran on the Gmail REST AP
 
 ### A chat that never blocks
 
-A standard chat is turn-based: while a bot researches for four minutes, you wait. The background-tasks mode puts a fast front session in charge of every message and runs heavy work in background agents that the front starts, steers and stops ([ADR-0011](adr/0011-background-tasks-chat-mode.md)). It was built as a throwaway prototype first and ported only after the prototype showed front replies in 0.7 to 3.4 seconds with agents running. The front's routing is checked by a labelled evaluation of 31 cases against the real model, gated at 90%. The last recorded run scored 30 of 31, and the miss is written up in the ADR.
+A standard chat is turn-based: while a bot researches for four minutes, you wait. The background-tasks mode puts a fast front session in charge of every message and runs heavy work in background tasks that the front starts, steers and stops ([ADR-0011](adr/0011-background-tasks-chat-mode.md)). The host runs each task as a session of its own, so the mode works on every harness ([ADR-0019](adr/0019-host-runs-background-tasks.md)). It was built as a throwaway prototype first and ported only after the prototype showed front replies in 0.7 to 3.4 seconds with work running. The front's routing is checked by a labelled evaluation of 31 cases against the real model, gated at 90%. The last recorded run, from before the host ran the tasks, scored 30 of 31, and the miss is written up in ADR-0011.
 
 ### Guard the owner's plan, not just their data
 
@@ -65,10 +65,10 @@ What leaves the owner's machine, and when, is listed in [docs/privacy.md](privac
 
 ## How quality is checked
 
-`bun run check` is the gate on every push. It runs, in order: the formatter, a type-aware linter, a dead-code check (knip), the TypeScript compiler, dependency-cruiser (which enforces the layering of [ADR-0003](adr/0003-feature-modules-and-dependency-rules.md): no import cycles, no feature reaching into another's private files, the web and desktop packages importing only the shared contract) and about 2,500 tests in 200 files (`bun test` prints the count), with a coverage floor per file.
+`bun run check` is the gate on every push. It runs, in order: the formatter, a type-aware linter, a dead-code check (knip), the TypeScript compiler, dependency-cruiser (which enforces the layering of [ADR-0003](adr/0003-feature-modules-and-dependency-rules.md): no import cycles, no feature reaching into another's private files, the web and desktop packages importing only the shared contract) and the tests (`bun test` prints the count).
 
-- **Whole-host tests against fakes.** Most host tests start a whole host, with its HTTP listeners, database and composition root, against a fake Claude CLI, a fake Telegram Bot API, a fake Google and a fake release feed, all on loopback. No test touches the real network, and each fake records what it was sent, so tests assert what crossed the wire rather than mocking internals.
-- **Browser smokes.** Eight smokes drive the real web UI in headless Chrome: answering from the UI, the background-tasks chat, scrolling, Telegram linking, file uploads. Desktop smokes drive the packaged Electron app, including `kill -9` with nothing left running.
+- **Whole-host journeys in memory.** Each thing a user must be able to rely on, such as a command that runs only once it is allowed, is a test that starts a whole host, with its database and composition root, and talks to its HTTP API. HTTP, child processes and time are in memory: the five agent CLIs, Telegram and Google are fakes that speak the real protocols. A test that would start a process, open a connection or wait for time fails, so results do not depend on the machine.
+- **Browser smokes.** Nine smokes drive the real web UI in headless Chrome: answering from the UI, the background-tasks chat, scrolling, Telegram linking, file uploads, the five harnesses. Desktop smokes drive the packaged Electron app, including `kill -9` with nothing left running.
 - **Release integrity.** Releases ship an Ed25519-signed `SHA256SUMS`, and the installer and update helper verify it against a key pinned in the repository.
 - **Honest status.** [docs/features.md](features.md) marks each feature Stable, Beta or Planned, and keeps a list of claims that have never been run, such as the Windows installer.
 

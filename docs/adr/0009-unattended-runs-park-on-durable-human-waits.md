@@ -14,7 +14,7 @@ Today none of them can work in a routine.
 - `browser_login` (`browser/tools/credentials.ts`) and takeover (`browser/tools/takeover.ts`) refuse every unattended run, even for a vault entry the owner granted.
 - Waits and asks live in memory only (`chat.pending` in `host-server/chats.ts`, `human-waits.ts`). A restart or a deploy loses them, and a run that waits all night is a run whose state a restart can erase.
 
-Approvals are also awaited in-process: `canUseTool` in `bots/thread.ts` holds the SDK call open until `delegate.approve` answers. That is fine for a person at the screen. For a run that may wait for hours it holds a turn, a Chrome and a process for nothing.
+Approvals are also awaited in-process: `canUseTool` in `bots/claude-session.ts` holds the SDK call open until `delegate.approve` answers. That is fine for a person at the screen. For a run that may wait for hours it holds a turn, a Chrome and a process for nothing.
 
 The owner's phone is the usual place to answer ([ADR-0010](0010-channels-deliver-needs-you-items.md)), so the answer can arrive hours after the question, from a place that is not the web UI.
 
@@ -32,6 +32,8 @@ An unattended run that meets a human wait parks. It does not deny and it does no
 - **Vault use unattended.** A routine uses a granted vault entry without the owner only when the owner approved that entry's first use interactively (`login.ts` asks on first use). A first use, or a new grant, parks. A takeover parks and pings the owner, and the run continues in the same session when the owner hands the browser back.
 - **No park for a source that needs a login the bot lacks.** A page that asks for a login on a site where the bot has no granted vault entry is "source unavailable": the run skips it, says so in its report and goes on. It does not park. The code names no site; bot-wall detection and hand-off are a separate decision.
 - **The `untrusted` flag comes with the triggers milestone, not now.** It is stored on runs and turns started by a webhook, an email or `POST /api/bots/<id>/events`. Under it every `auto` integration tool asks, and "always allow" does not apply. Whether the host-served tools (`mcp__host__*`, `mcp__browser__*`, `mcp__bots__*`, `mcp__routines__*`), which `canUseTool` allows before any policy check today, also ask is decided with the triggers milestone (`docs/research/webhook-research.md` proposes they do). Today nothing marks such a turn and `auto` tools run freely in it. Browsing does not set the flag: every routine that browses reads untrusted pages, so tool policies are the defence there.
+
+**An outcome is kept until it is taken (amended 2026-12-30).** Closing a wait that belongs to no run does not mean the bot or task has its outcome: it may still be on its way, behind a busy turn or held while an update drains. `human_waits.delivered_at` is set only once the waiting call took it, or a turn started with it, and a host that starts sends every closed row without it again, to the task the row names, else to the bot. A run's waits are told by the run, which marks them the same way. Rows closed before this rule were marked delivered by the migration that introduced it.
 
 ## Alternatives considered
 

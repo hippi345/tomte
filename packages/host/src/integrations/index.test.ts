@@ -1,14 +1,17 @@
 import { Database } from "bun:sqlite";
 import { afterAll, beforeAll, beforeEach, expect, test } from "bun:test";
-import { mkdirSync, mkdtempSync, readdirSync, readFileSync, writeFileSync } from "node:fs";
+import {
+  mkdirSync,
+  mkdtempSync,
+  readdirSync,
+  readFileSync,
+  symlinkSync,
+  writeFileSync,
+} from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 
 import { Client } from "@modelcontextprotocol/sdk/client/index.js";
-import {
-  StdioClientTransport,
-  getDefaultEnvironment,
-} from "@modelcontextprotocol/sdk/client/stdio.js";
 import { McpServer } from "@modelcontextprotocol/sdk/server/mcp.js";
 import { WebStandardStreamableHTTPServerTransport } from "@modelcontextprotocol/sdk/server/webStandardStreamableHttp.js";
 
@@ -196,7 +199,7 @@ test("remove forgets the tool policies", async () => {
 });
 
 test("empty, malformed names and malformed urls are rejected and save nothing", async () => {
-  for (const name of ["", "Bad", "1x", "has-dash", "a".repeat(33)]) {
+  for (const name of ["", "Bad", "1x", "has-dash", "a".repeat(33), "crm__eu", "crm_"]) {
     await expect(integrations.addCustom({ name, url, transport: "http" })).rejects.toBeInstanceOf(
       InvalidInput,
     );
@@ -223,6 +226,33 @@ test.each(["host", "browser", "bots", "routines", "gmail"])(
     expect(changes).toBe(0);
   },
 );
+
+test("a stored name in which a tool's name could begin stops working, and says why", async () => {
+  const db = migrate(new Database(":memory:"));
+  store.insert(db, {
+    id: "old",
+    catalogId: null,
+    name: "host__notes",
+    transport: { type: "http", url },
+    auth: { kind: "none" },
+    enabled: true,
+    state: "connected",
+    error: null,
+    createdAt: 1,
+    updatedAt: 1,
+  });
+  const l = createIntegrations({
+    db,
+    secrets,
+    hostDir,
+    onChange: () => {},
+    oauthRedirectUrl: REDIRECT,
+  });
+  const card = l.list().find((i) => i.id === "old");
+  expect(card).toMatchObject({ state: "failed", error: expect.stringContaining("underscores") });
+  expect((await l.session()).mcpServers).toEqual({});
+  await expect(l.probe("old")).rejects.toBeInstanceOf(InvalidInput);
+});
 
 test("a duplicate name is rejected", async () => {
   await add();
@@ -414,71 +444,6 @@ test("a built-in rejects a token it has no auth for", async () => {
   await expect(integrations.setBearer(gmail.id, "x")).rejects.toThrow(InvalidInput);
 });
 
-const fixture = `${import.meta.dir}/../testing/stdio-server.ts`;
-const addLocal = (name = "loc", env: Record<string, string> = { FIXTURE_SECRET: "s3cret-value" }) =>
-  integrations.addCustom({
-    name,
-    transport: "stdio",
-    command: process.execPath,
-    args: [fixture],
-    env,
-  });
-
-test("a local server is discovered by launching its command, and its env value reaches the process", async () => {
-  const i = await addLocal();
-  expect(i.state).toBe("connected");
-  expect(i.tools.map((t) => [t.name, t.policy])).toEqual([
-    ["echo_secret", "auto"],
-    ["wipe", "ask"],
-  ]);
-});
-
-test("session output carries command, arguments and stored env values; listings expose names only", async () => {
-  await addLocal();
-  expect((await integrations.session()).mcpServers).toEqual({
-    loc: {
-      type: "stdio",
-      command: process.execPath,
-      args: [fixture],
-      env: { FIXTURE_SECRET: "s3cret-value" },
-    },
-  } as never);
-  const listed = JSON.stringify(integrations.list());
-  expect(listed).toContain("FIXTURE_SECRET");
-  expect(listed).not.toContain("s3cret-value");
-});
-
-test("a command that fails to start is failed with the error and the session still opens", async () => {
-  await add("fx");
-  const bad = await integrations.addCustom({
-    name: "bad",
-    transport: "stdio",
-    command: "/nonexistent/tomte-cmd",
-    args: [],
-  });
-  expect(bad.state).toBe("failed");
-  expect(bad.error).toBeTruthy();
-  expect(Object.keys((await integrations.session()).mcpServers)).toEqual(["fx"]);
-});
-
-test("Off, Ask and Auto apply to local tools like remote ones", async () => {
-  const { id } = await addLocal();
-  integrations.setPolicy(id, "echo_secret", "off");
-  expect(integrations.decide("mcp__loc__echo_secret")).toBe("deny");
-  expect((await integrations.session()).disallowedTools).toEqual(["mcp__loc__echo_secret"]);
-  integrations.setPolicy(id, "wipe", "auto");
-  expect(integrations.decide("mcp__loc__wipe")).toBe("allow");
-  integrations.setPolicy(id, "wipe", "ask");
-  expect(integrations.decide("mcp__loc__wipe")).toBe("ask");
-});
-
-test("removing a local server deletes its env secret", async () => {
-  const { id } = await addLocal();
-  expect(secrets.entries.size).toBe(1);
-  await integrations.remove(id);
-  expect(secrets.entries.size).toBe(0);
-});
-
 test("a local server needs a command and valid env names", async () => {
   await expect(
     integrations.addCustom({ name: "x", transport: "stdio", command: "  " }),
@@ -491,28 +456,6 @@ test("a local server needs a command and valid env names", async () => {
       env: { "BAD-KEY": "1" },
     }),
   ).rejects.toBeInstanceOf(InvalidInput);
-});
-
-test("the session config launches a server that sees the stored secret", async () => {
-  await addLocal();
-  const cfg = (await integrations.session()).mcpServers["loc" as ServerName] as {
-    command: string;
-    args: string[];
-    env: Record<string, string>;
-  };
-  const client = new Client({ name: "t", version: "1" });
-  await client.connect(
-    new StdioClientTransport({
-      command: cfg.command,
-      args: cfg.args,
-      env: { ...getDefaultEnvironment(), ...cfg.env },
-    }),
-  );
-  const res = (await client.callTool({ name: "echo_secret", arguments: {} })) as {
-    content: { text: string }[];
-  };
-  await client.close();
-  expect(res.content[0]!.text).toBe("s3cret-value");
 });
 
 const skillDir = (root: string, name: string, description: string) => {
@@ -553,6 +496,23 @@ test("a local skills folder lists every skill with its description and builds a 
   expect((await integrations.session()).plugins).toEqual([]);
   expect(readdirSync(join(hostDir, "plugins"))).toEqual([]);
   expect((await integrations.session()).mcpServers).toHaveProperty("fx");
+});
+
+test("a skill's link out of its source is left out of the copy bots read, one within it is not", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "skills-"));
+  const secret = join(mkdtempSync(join(tmpdir(), "outside-")), "key");
+  writeFileSync(secret, "private");
+  skillDir(dir, "alpha", "Does alpha");
+  skillDir(dir, "beta", "Does beta");
+  symlinkSync(secret, join(dir, "alpha", "ref"));
+  symlinkSync(join(dir, "beta", "extra.txt"), join(dir, "alpha", "shared.txt"));
+  await addWithSkills(dir);
+  const [plugin] = (await integrations.session()).plugins;
+  expect(readdirSync(join(plugin!.path, "skills", "alpha")).sort()).toEqual([
+    "SKILL.md",
+    "extra.txt",
+    "shared.txt",
+  ]);
 });
 
 test("skill switches survive a re-install over the same database and a new skill starts on", async () => {
@@ -841,6 +801,51 @@ test("OAuth: a token 4 minutes from expiry is refreshed; 10 minutes out is left 
     const refreshed = await integrations.session();
     expect(JSON.stringify(refreshed.mcpServers["oa" as ServerName])).not.toBe(first);
     expect(refreshed.expiresAt).toBe(clock + 3600_000 - 5 * 60_000);
+  } finally {
+    await f.server.stop(true);
+  }
+});
+
+test("a connection of the host's own outlives its token: it refreshes once for the requests that need it", async () => {
+  const f = oauthFixture();
+  const client = new Client({ name: "gateway", version: "1" });
+  try {
+    const { id } = await integrations.addCustom({
+      name: "oa",
+      url: f.url,
+      transport: "http",
+      oauth: true,
+    });
+    const x = f.approve((await integrations.connectOAuth(id)).authorizeUrl);
+    await integrations.finishOAuth(x.state, { code: x.code });
+    await client.connect(await (await integrations.session()).connect("oa"));
+    // The old token is refused from here on, and the refresh token works once.
+    f.expireAll();
+    clock += 3600_000;
+    const lists = await Promise.all([client.listTools(), client.listTools(), client.listTools()]);
+    expect(lists.map((l) => l.tools.length)).toEqual([2, 2, 2]);
+  } finally {
+    await client.close();
+    await f.server.stop(true);
+  }
+});
+
+test("a disconnect during a token refresh stays disconnected: the new tokens are not stored", async () => {
+  const f = oauthFixture();
+  try {
+    const { id } = await integrations.addCustom({
+      name: "oa",
+      url: f.url,
+      transport: "http",
+      oauth: true,
+    });
+    const x = f.approve((await integrations.connectOAuth(id)).authorizeUrl);
+    await integrations.finishOAuth(x.state, { code: x.code });
+    clock += 3600_000;
+    const opening = integrations.session();
+    await integrations.disconnect(id);
+    await opening;
+    expect([...secrets.entries.values()].join()).not.toContain("refresh_token");
   } finally {
     await f.server.stop(true);
   }

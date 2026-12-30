@@ -18,7 +18,13 @@ const bot = (needsYou: number) => ({ needsYou }) as BotSummary;
 const status = (problems: HostStatus["problems"]): HostStatus => ({
   version: "0.1.0",
   mode: "remote",
-  claude: { state: problems.length > 0 ? "signed-out" : "signed-in", ignoredEnv: [], checkedAt: 1 },
+  harnesses: {
+    claude: { name: "Claude", state: problems.length > 0 ? "signed-out" : "ready" },
+    codex: { name: "Codex", state: "missing" },
+    antigravity: { name: "Antigravity", state: "missing" },
+    opencode: { name: "OpenCode", state: "missing" },
+    pi: { name: "Pi", state: "missing" },
+  },
   update: { status: "unmanaged", reason: "no helper" },
   autoUpdate: false,
   problems,
@@ -36,7 +42,7 @@ describe("host lines", () => {
           name: "my-vps",
           connection: "open",
           bots: [bot(0), bot(2)],
-          status: status([{ kind: "claude-signed-out" }]),
+          status: status([{ kind: "harness-signed-out", harness: "claude", name: "Claude" }]),
         },
       }),
     );
@@ -50,7 +56,7 @@ describe("host lines", () => {
     const stale: Omit<HostView, "connection"> = {
       name: "my-vps",
       bots: [bot(4)],
-      status: status([{ kind: "claude-signed-out" }]),
+      status: status([{ kind: "harness-signed-out", harness: "claude", name: "Claude" }]),
     };
     const text = (v: HostView | undefined, local: HostState = running) =>
       hostLines(profiles, local, views(v ? { p1: v } : {})).map(hostLineText);
@@ -86,4 +92,17 @@ test("a failed update reads in the tray as the update that failed and what was p
       problem: { kind: "update-failed", version: "0.4.2", rolledBackTo: "0.4.1" },
     }),
   ).toBe("my-vps: connected · 1 needs you · Update to 0.4.2 failed, rolled back to 0.4.1");
+});
+
+test("a harness that cannot be used reads in the tray as missing or not working", () => {
+  const text = (state: "missing" | "failed") =>
+    hostLineText({
+      id: "p1",
+      name: "my-vps",
+      state: "connected",
+      needsYou: 1,
+      problem: { kind: "harness-unavailable", harness: "codex", name: "Codex", state },
+    });
+  expect(text("missing")).toBe("my-vps: connected · 1 needs you · Codex not installed");
+  expect(text("failed")).toBe("my-vps: connected · 1 needs you · Codex not working");
 });

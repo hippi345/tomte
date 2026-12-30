@@ -1,7 +1,7 @@
-import type { PermissionResult } from "@anthropic-ai/claude-agent-sdk";
-
 import type { HostDelegate } from "../bots/index.ts";
-import { approvalActions, canonicalInput, googleConfirmation, type Waits } from "../waits/index.ts";
+import type { CallDecision } from "../harness/index.ts";
+import { canonicalInput } from "../platform/canonical.ts";
+import { approvalActions, googleConfirmation, type Waits } from "../waits/index.ts";
 
 /** What of the human waits a parked request needs. */
 export type ParkingWaits = Pick<
@@ -30,16 +30,17 @@ export function parkingDelegate(
       });
       return "Your question was sent to the owner, who is not watching this run. The answer will arrive later as a message in this conversation. End your turn now: do not guess, do not ask again and do not wait.";
     },
-    approve: async (tool, input, reason): Promise<PermissionResult> => {
+    approve: async (tool, input, reason, once): Promise<CallDecision> => {
       if (waits.consumeApproval(botId, tool, input) || waits.admitConfirmed(botId, tool, input))
-        return { behavior: "allow", updatedInput: input };
+        return { allow: true, input };
       waits.open(botId, {
         kind: "tool_approval",
         payload: { tool, input, canonical: canonicalInput(input), reason },
-        actions: approvalActions(tool, locked(tool)),
+        actions: approvalActions(tool, once === true || locked(tool)),
       });
       return {
-        behavior: "deny",
+        allow: false,
+        parked: true,
         message: `The request to use ${tool} was sent to the owner, who is not watching this run. It was not allowed yet. End your turn now: do not retry and do not work around it. The answer will arrive later as a message in this conversation.`,
       };
     },

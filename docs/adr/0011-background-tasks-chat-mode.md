@@ -1,10 +1,10 @@
 # 0011: Background-tasks chat mode is a per-bot second chat mode, run by a long-lived front session and background agents
 
-Status: accepted. Relates to [ADR-0002](0002-bot-handoffs-are-async-a2a-tasks-on-a-host-endpoint.md) (handoff results arrive through `deliver()`), [ADR-0003](0003-feature-modules-and-dependency-rules.md) (the new host feature module) and [ADR-0004](0004-web-feature-modules-and-host-store.md) (web feature modules and the host store). The spec is `docs/plans/background-tasks-chat.md`; the prototype is `../double-loop/v3`, its design `../double-loop/docs/double-loop-design.md` (§ "v3 as built") and its plan `../double-loop/docs/v3-plan.md`.
+Status: accepted. How tasks run is replaced by [ADR-0019](0019-host-runs-background-tasks.md): the host runs each as a session of its own, on any harness, and the front has the tools `start_task`, `queue_task`, `steer_task` and `stop_task`. What follows about `Agent`, `SendMessage`, `TaskStop`, `cancel_queued`, hooks, `observe.ts`, `guard.ts`, queue dispatch and front recovery is history. Relates to [ADR-0002](0002-bot-handoffs-are-async-a2a-tasks-on-a-host-endpoint.md) (handoff results arrive through `deliver()`), [ADR-0003](0003-feature-modules-and-dependency-rules.md) (the new host feature module) and [ADR-0004](0004-web-feature-modules-and-host-store.md) (web feature modules and the host store). The spec is `docs/plans/background-tasks-chat.md`; the prototype is `../double-loop/v3`, its design `../double-loop/docs/double-loop-design.md` (§ "v3 as built") and its plan `../double-loop/docs/v3-plan.md`.
 
 ## Context
 
-A bot's chat is turn-based: `Thread` holds one SDK `query()` per bot, `Chat.busy` allows one turn at a time, and a message sent mid-turn is queued and drained into the next turn. Heavy work (research, file edits) therefore blocks the conversation for minutes.
+A bot's chat is turn-based: a bot thread holds one SDK `query()` per bot, `Chat.busy` allows one turn at a time, and a message sent mid-turn is queued and drained into the next turn. Heavy work (research, file edits) therefore blocks the conversation for minutes.
 
 The prototype in `../double-loop/v3` showed another shape on the same Claude Agent SDK: one long-lived, fast **front** session answers every message within seconds, and heavy work runs in **background agents** the front starts, steers and stops. Its runs show front replies in 0.7 to 3.4 s with an agent running, a steer changing a running agent's scope, three agents in parallel, a `kill -9` with two agents running followed by a resume, and a worker's file tools refused outside its workspace. They also show tasks that fail to start and a stop that misses its id, which the port must handle.
 
@@ -37,7 +37,7 @@ The background-tasks chat mode is added as a second mode beside the unchanged st
 
 | File            | Owns                                                                                                                                      |
 | --------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
-| `front.ts`      | `FrontSession`: shaped like `Thread`, but a pump consumes the query iterator for the session's whole life, not per turn                   |
+| `front.ts`      | `FrontSession`: like a bot thread, but a pump consumes the query iterator for the session's whole life, not per turn                      |
 | `agents.ts`     | agent definitions and prompts, `ProgressAttribution`, the in-process `loop` MCP server (`record_progress`, `queue_task`, `cancel_queued`) |
 | `observe.ts`    | SDK messages and hooks → store rows and `ServerEvent`s through a callback the chat supplies                                               |
 | `tasks.ts`      | task registry folded from the log, app queue (`after`), dispatch and re-dispatch                                                          |
@@ -53,13 +53,13 @@ Chat mode dispatch lives in `host-server/chats.ts` (`send`, `deliver`, `reconfig
 - **Busy semantics stay.** Standard `busy`, `inbox` and `drain` are untouched; a background-tasks chat bypasses them rather than overloading them.
 - **Context growth.** Reports stay out of the front's context, as in v3; auto-compaction handles the rest and `compacted` events already render.
 - **Subscription limits.** Parallel agents share the user's 5-hour and weekly limits. `rate_limit_event` (status, utilization, reset) is surfaced next to the context meter when the bot is in background-tasks mode.
-- **CLI-version drift.** Background tool filtering, task events and `SendMessage` resume have changed across recent Claude Code versions. The managed CLI version is pinned in `harness/cli.ts`; rerun the routing eval and a manual restart test when bumping it.
+- **CLI-version drift.** Background tool filtering, task events and `SendMessage` resume have changed across recent Claude Code versions. The managed CLI follows npm's `latest` (`harness/claude.ts`); rerun the routing eval when a new release may change what it checks.
 
 **Defaults.** Front: `claude-haiku-5-5` with `thinking: {type: "disabled"}`, whatever model the bot is set to (the bot's model and effort drive its background agents); other models at `effort: "low"`. Agents: `claude-sonnet-5-5` at `medium` effort, `maxTurns` 60 (researcher) and 80 (worker). `MAX_PARALLEL` is 3, set through `CLAUDE_CODE_MAX_CONCURRENT_SUBAGENTS`. The environment sets `CLAUDE_CODE_RESUME_INTERRUPTED_TURN=1`; options set `agentProgressSummaries: true` and `includePartialMessages: true`. Unprompted progress pings are off.
 
 **Non-goals.** v3's devtools page, trace rows and SDK cost estimate; unprompted progress updates; browser tools on background agents; multiple front sessions per bot.
 
-**SDK version.** The installed `@anthropic-ai/claude-agent-sdk` is 0.3.318 and v3 ran on 0.3.322. Comparing the two `sdk.d.ts` files, the definitions the port depends on are identical apart from comments and whitespace: `SDKTaskStartedMessage`, `SDKTaskProgressMessage` (including `summary`), `SDKTaskNotificationMessage`, `SubagentStopHookInput.last_assistant_message`, `agentProgressSummaries`, `AgentDefinition.background`, `SDKUserMessage.isSynthetic` and `priority`, `PreToolUseHookInput` and `SDKRateLimitEvent`. The files differ elsewhere (comment text and additions to unrelated control requests and options), none of which the port uses. There is no SDK bump for this feature; re-check when the managed CLI version in `harness/cli.ts` is bumped.
+**SDK version.** The installed `@anthropic-ai/claude-agent-sdk` is 0.3.318 and v3 ran on 0.3.322. Comparing the two `sdk.d.ts` files, the definitions the port depends on are identical apart from comments and whitespace: `SDKTaskStartedMessage`, `SDKTaskProgressMessage` (including `summary`), `SDKTaskNotificationMessage`, `SubagentStopHookInput.last_assistant_message`, `agentProgressSummaries`, `AgentDefinition.background`, `SDKUserMessage.isSynthetic` and `priority`, `PreToolUseHookInput` and `SDKRateLimitEvent`. The files differ elsewhere (comment text and additions to unrelated control requests and options), none of which the port uses. There is no SDK bump for this feature.
 
 **Evaluation (2026-11-16, Claude Code 2.1.322, owner-approved, temp data roots only).**
 

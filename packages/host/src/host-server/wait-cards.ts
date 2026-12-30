@@ -1,4 +1,5 @@
 import type { Answered, CardItem, CardSource } from "../channels/index.ts";
+import { showInvisible } from "../platform/untrusted-text.ts";
 import type { Wait, Waits } from "../waits/index.ts";
 import type { Chats } from "./chats.ts";
 
@@ -88,7 +89,7 @@ type Confirmation = Extract<Wait, { kind: "google_confirmation" }>;
 
 /** The exact input an approval or a Google confirmation covers, as the web UI shows it. */
 const inputOf = (w: Extract<Wait, { kind: "tool_approval" }> | Confirmation) =>
-  JSON.stringify(w.payload.input, null, 2);
+  showInvisible(JSON.stringify(w.payload.input, null, 2));
 
 /**
  * What the owner is told when the card cannot show all of what they would allow: the input of an approval, or Google's question and
@@ -113,12 +114,12 @@ function tooLong(w: Wait): string | undefined {
 
 /** Google's message and the call's input: in full when the card can show both, else each cut so that both fit. */
 function confirmationText(w: Confirmation, full: boolean): string {
-  const { question, tool } = w.payload;
+  const { question, tool, task } = w.payload;
   const message = full ? w.payload.message : cut(w.payload.message, CUT_MESSAGE_BUDGET);
   const input = full
     ? inputOf(w)
     : cut(inputOf(w), SHOWN_BUDGET - Math.min(question.length, QUESTION_BUDGET) - message.length);
-  return `${plainText(message)}\n\nTool: ${tool}\n\nInput:\n${input}`;
+  return `${plainText(message)}\n\nTool: ${tool}${task === undefined ? "" : `\nTask: ${task}`}\n\nInput:\n${input}`;
 }
 
 /** A question linked to an external event is answered by that event's own card (through `pendingAskFor`), so it gets none. */

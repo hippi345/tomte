@@ -7,7 +7,7 @@ import { StringDecoder } from "node:string_decoder";
 
 import { LaunchToken, SidecarReady } from "@tomte/contract/sidecar";
 
-/** The first launch installs the Claude CLI, which downloads it, so the ready line can be slow. */
+/** How long the host may take to print its ready line. */
 const READY_TIMEOUT_MS = 180_000;
 /** The host needs this long to stop its bots and browsers after its stdin ends; past it, it is killed. */
 const STOP_TIMEOUT_MS = 30_000;
@@ -25,7 +25,7 @@ export interface Sidecar {
 }
 
 /** The host did not become ready; the message is fit to show the user and includes the end of the host's log. */
-export class SidecarStartError extends Error {}
+class SidecarStartError extends Error {}
 
 /** The tail of the host log, for an error the user sees. */
 export function logTail(logFile: string): string {

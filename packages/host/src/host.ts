@@ -6,27 +6,33 @@ import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { createInterface } from "node:readline";
 
-import { getSessionInfo } from "@anthropic-ai/claude-agent-sdk";
+import { HarnessId } from "@tomte/contract/events";
 import { z } from "zod";
 
 import {
-  Thread,
   botContext,
   botFilesPath,
   createBot,
   currentSession,
   getBot,
+  hasSession,
   newSession,
+  openClaudeThread,
+  sessionsPath,
   touchBot,
   type HostDelegate,
 } from "./bots/index.ts";
 import { installManagedEngine } from "./browser/index.ts";
 import { createDeviceAuth } from "./device-auth/index.ts";
 import {
+  HARNESSES,
   adoptClaudeConfigDir,
   authCommand,
   claudeConfigDir,
+  cliRoot,
   createClaudeAccess,
+  harnessEnv,
+  installCli,
   installManagedCli,
   resolveCli,
   type ClaudeAccess,
@@ -61,7 +67,7 @@ function delegate(answer: string): HostDelegate {
     },
     approve: async (tool, input, reason) => {
       log(`[host] approval request: ${tool} (${reason}) -> allow`);
-      return { behavior: "allow", updatedInput: input };
+      return { allow: true, input };
     },
   };
 }
@@ -93,8 +99,7 @@ const testBot = (cwd: string, sessionId: string) => {
 async function phaseCreate(cwd: string, sessionId: string) {
   const { cli, claude } = preflight();
   banner(cli, sessionId);
-  const t = new Thread({
-    cli,
+  const t = openClaudeThread({
     claude,
     cwd,
     ...testBot(cwd, sessionId),
@@ -113,8 +118,7 @@ async function phaseCreate(cwd: string, sessionId: string) {
 async function phaseResume(cwd: string, sessionId: string) {
   const { cli, claude } = preflight();
   banner(cli, sessionId);
-  const t = new Thread({
-    cli,
+  const t = openClaudeThread({
     claude,
     cwd,
     ...testBot(cwd, sessionId),
@@ -157,6 +161,10 @@ async function chat(botArg?: string) {
   const cwd = ensureWorkspace(config.dataRoot);
   const bot = botArg ? getBot(config.dataRoot, botArg) : createBot(config.dataRoot, "CLI chat");
   if (!bot) throw new Error(`no bot ${botArg} in ${config.dataRoot}`);
+  if (bot.harness !== "claude")
+    throw new Error(
+      `${bot.name} runs on ${bot.harness}; this command only chats with Claude Code bots`,
+    );
   const rl = createInterface({ input: process.stdin, terminal: false });
   const lines: string[] = [];
   const waiters: ((l: string | null) => void)[] = [];
@@ -179,16 +187,15 @@ async function chat(botArg?: string) {
         (await ask(
           `\n[approve ${tool}? ${reason}] ${JSON.stringify(input).slice(0, 300)}\n(y/N) `,
         )) ?? "";
-      return /^y/i.test(a)
-        ? { behavior: "allow", updatedInput: input }
-        : { behavior: "deny", message: "user declined" };
+      return /^y/i.test(a) ? { allow: true, input } : { allow: false, message: "user declined" };
     },
   };
   const current = currentSession(bot);
-  const resume = current !== undefined && !!(await getSessionInfo(current, { dir: cwd }));
+  const resume =
+    current !== undefined &&
+    (await hasSession(cwd, sessionsPath(config.dataRoot, bot.id), current));
   const open = (resume: boolean) =>
-    new Thread({
-      cli,
+    openClaudeThread({
       claude,
       cwd,
       ...botContext(config.dataRoot, bot),
@@ -233,6 +240,73 @@ async function chat(botArg?: string) {
   rl.close();
   console.log(`resume later with: bun packages/host/src/host.ts chat ${bot.id}`);
 }
+/** The harness a subcommand names, Claude when it names none; an unknown name ends the process. */
+function namedHarness(name: string | undefined): HarnessId {
+  const id = HarnessId.safeParse(name ?? "claude");
+  if (id.success) return id.data;
+  log(`error: unknown harness "${name}": expected one of ${HarnessId.options.join(", ")}`);
+  process.exit(2);
+}
+
+async function installHarness(name: string | undefined) {
+  const id = namedHarness(name);
+  if (id === "claude") return console.log(`installed ${await installManagedCli(config.dataRoot)}`);
+  const { cli, connect } = HARNESSES[id];
+  if (!cli.source) {
+    log(connect);
+    process.exit(1);
+  }
+  console.log(
+    `installed ${await installCli({ ...cli, source: cli.source }, cliRoot(config.dataRoot, id))}`,
+  );
+}
+
+/** The Claude CLI's sign-in or its status, in the foreground. */
+async function claudeAuth(sub: "status" | "login") {
+  const { cli, claude } = preflight();
+  const code = await authCommand(cli, sub, claude.spawnSpec().env);
+  if (sub === "status" || code !== 0) process.exit(code);
+  // A sign-in can land where the host's children do not look, such as a keyring that exists only in this terminal session.
+  const { state } = await claude.recheck("host-command");
+  if (state === "signed-out") {
+    log(
+      `error: the sign-in is not visible to the host: after login, \`auth status\` in ${claudeConfigDir(config)} reports signed out`,
+    );
+    process.exit(1);
+  }
+  if (state === "unknown")
+    log(`warning: could not confirm the sign-in in ${claudeConfigDir(config)}`);
+}
+
+/** A harness's own sign-in with the caller's terminal, pointed at its private home (`loginEnv`); exits with its code. */
+async function loginHarness(name: string | undefined, provider: string | undefined) {
+  const id = namedHarness(name);
+  if (id === "claude") return claudeAuth("login");
+  const harness = HARNESSES[id];
+  const example = harness.providers?.example;
+  if (example && !provider)
+    throw new Error(`name the provider to sign in to, such as \`login ${id} ${example}\``);
+  const cli = resolveCli(config.dataRoot, harness);
+  if (!cli) {
+    log(
+      harness.cli.source
+        ? `${harness.name} is not installed; run \`${hostCommand("install-cli", id, "--data-root", config.dataRoot)}\``
+        : harness.connect,
+    );
+    process.exit(1);
+  }
+  const child = spawnSync(
+    cli.path,
+    [...harness.loginArgs, ...(example && provider ? [provider] : [])],
+    {
+      stdio: "inherit",
+      env: harnessEnv(config.dataRoot, harness),
+    },
+  );
+  if (child.error) throw child.error;
+  process.exit(child.status ?? 1);
+}
+
 const [cmd, a1, a2] = positionals;
 try {
   switch (cmd) {
@@ -248,7 +322,10 @@ try {
       await phaseResume(a1, a2);
       break;
     case "install-cli":
-      console.log(`installed ${await installManagedCli(config.dataRoot, a1)}`);
+      await installHarness(a1);
+      break;
+    case "login":
+      await loginHarness(a1, a2);
       break;
     case "install-browser":
       console.log(`installed ${await installManagedEngine(config.dataRoot, a1)}`);
@@ -265,23 +342,11 @@ try {
       await (await import("./browser/smoke.ts")).runBrowserSmoke(config);
       break;
     case "auth-status":
-    case "auth-login": {
-      const { cli, claude } = preflight();
-      const status = cmd === "auth-status";
-      const code = await authCommand(cli, status ? "status" : "login", claude.spawnSpec().env);
-      if (status || code !== 0) process.exit(code);
-      // A sign-in can land where the host's children do not look, such as a keyring that exists only in this terminal session.
-      const { state } = await claude.recheck("host-command");
-      if (state === "signed-out") {
-        log(
-          `error: the sign-in is not visible to the host: after login, \`auth status\` in ${claudeConfigDir(config)} reports signed out`,
-        );
-        process.exit(1);
-      }
-      if (state === "unknown")
-        log(`warning: could not confirm the sign-in in ${claudeConfigDir(config)}`);
+      await claudeAuth("status");
       break;
-    }
+    case "auth-login":
+      await claudeAuth("login");
+      break;
     default: {
       preflight();
       const cwd = realpathSync(mkdtempSync(join(tmpdir(), "tomte-ws-")));

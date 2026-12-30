@@ -24,7 +24,7 @@ bun install        # also installs the git hooks (lefthook)
 bun run check      # every gate; green on a fresh clone
 ```
 
-Or skip the local setup: [`.devcontainer/`](.devcontainer/) has Bun, gitleaks and the Linux tools the tests need, and runs `bun install` on creation, so a GitHub Codespace or VS Code's Dev Containers can run `bun run check` straight away. It has no Chrome, so smokes still run on your own machine.
+Or skip the local setup: [`.devcontainer/`](.devcontainer/) has Bun, gitleaks and the Linux tools a bot's shell sandbox needs, and runs `bun install` on creation, so a GitHub Codespace or VS Code's Dev Containers can run `bun run check` straight away. It has no Chrome, so smokes still run on your own machine.
 
 ## Run it
 
@@ -35,7 +35,7 @@ bun run host pair  # in a second terminal: prints a one-time code to enter in th
 
 The host keeps its data (bots, database, workspace) in your user data folder (`~/Library/Application Support/tomte` on macOS, `$XDG_DATA_HOME/tomte` or `~/.local/share/tomte` on Linux, `%APPDATA%\tomte` on Windows). To keep development apart from a Tomte you use, set `TOMTE_DATA_ROOT` to another folder for both commands. [`.env.example`](.env.example) lists every variable the host reads.
 
-Bots run on the Claude Code CLI with your own Claude sign-in. `bun run host install-cli` installs the CLI into the data root, and `bun run host auth-login` signs it in (or sign in from the Models page of the web UI).
+Bots run on an agent CLI with your own sign-in. For Claude Code, `bun run host install-cli` installs the CLI into the data root, and `bun run host auth-login` signs it in (or sign in from the Models page of the web UI). For another harness use `bun run host install-cli <harness>` and `bun run host login <harness>`.
 
 ### Without a Claude subscription
 
@@ -62,9 +62,10 @@ Write another answer into `$FAKE_CLAUDE_DIR/result.txt` to change what it says. 
 | Dead code | `knip`      | An unused file, export or dependency. Delete it rather than exporting it.                                                         |
 | Types     | `typecheck` | `tsc` in every package, then `scripts/`.                                                                                          |
 | Layering  | `depcheck`  | dependency-cruiser: an import that crosses the module rules of [ADR-0003](docs/adr/0003-feature-modules-and-dependency-rules.md). |
-| Tests     | `test`      | `bun test` on four workers, then the coverage gates.                                                                              |
+| Tests     | `test`      | `bun test`, with HTTP, child processes and time in memory (`packages/host/src/testing/hermetic.ts`).                              |
+| Web build | `build:web` | Vite cannot build the web UI.                                                                                                     |
 
-Tests always run with coverage, and two gates apply: a per-file floor (`coverageThreshold` in `bunfig.toml`) and a floor on the totals (`BASELINE` in `scripts/check-coverage.ts`). They only go up. If your change lowers coverage, add tests; never lower a number. When your tests raise the totals, raise `BASELINE` to the new value rounded down.
+The journeys in `packages/host/src/journeys/` say what a user must be able to rely on, through the real host. There is no coverage gate. `bun run test:release` checks the installer's signature check and the database restore with real programs; the release and weekly workflows run it, and you need it only when you change `deploy/install.sh`, `packages/host/src/update-helper/system.ts` or `packages/host/src/harness/install.ts`.
 
 The hooks run on their own once `bun install` has installed them: pre-commit formats, lints and runs gitleaks on staged files, commit-msg checks the message, pre-push runs `bun run check`. Do not skip them with `--no-verify`.
 
@@ -80,7 +81,7 @@ The desktop smokes (`smoke:desktop*`) need a packaged macOS app; [packages/deskt
 - **Layout.** `packages/host` is the server (Bun), `packages/web` the web UI (React), `packages/desktop` the Electron app, `packages/contract` the shapes they share, `packages/notify` the `tomte-notify` sender. Modules and what may import what: [ADR-0003](docs/adr/0003-feature-modules-and-dependency-rules.md) and [ADR-0004](docs/adr/0004-web-feature-modules-and-host-store.md).
 - **Words.** [GLOSSARY.md](GLOSSARY.md) defines the domain terms (bot, routine, needs-you item, wait, front, report…). Use them in code, UI text and docs; add a term when you introduce one.
 - **Decisions.** A choice that is hard to reverse or that a reader would question gets an ADR in [`docs/adr/`](docs/adr/), numbered after the last one. Read the ADRs of the area you change first; an accepted ADR is not reopened in passing.
-- **Tests** check what a user of the code can observe, through the whole host where that is cheap (`startHandoffHost`, the fake CLI, the fake Telegram API). No test of a mock.
+- **Tests** check what a user of the code can observe, as a logic test (a function and what it returns) or a journey (the real host, through `packages/host/src/testing/journey.ts`). No test of a mock. A flaky test is fixed or deleted the same day, never retried.
 - **Docs** move with the code. When you change something AGENTS.md, a `docs/` page or `deploy/README.md` describes, update it in the same PR.
 
 ## Pull requests
